@@ -30,6 +30,7 @@ from gui.session_index import (
     cached_day_tracking_grid,
     day_sync,
     get_day_tracking_grid,
+    is_video_only,
     load_session_index,
     local_midnight_epoch,
 )
@@ -44,6 +45,7 @@ C_TRACKED = "#2b6cb0"
 C_UNTRACKED = "#cbd5e0"
 C_BROKEN = "#e53e3e"
 C_EVENT = "#dd6b20"
+C_FERAL = "#6b46c1"
 C_BLOCK = "#f6ad55"
 
 _HHMM = CustomJSTickFormatter(code="""
@@ -62,9 +64,12 @@ TABLE_TITLES = {
     "good_neurons": "Good<br>cells",
     "video": "Video<br>chunks",
     "tracked": "Tracked<br>chunks",
-    "annotated": "Annot.<br>chunks",
-    "events": "Events",
-    "top_events": "Top<br>events",
+    "feral": "FERAL<br>chunks",
+    "feral_events": "FERAL<br>events",
+    "top_feral": "Top FERAL<br>(reciprocal)",
+    "scored": "Scored<br>chunks",
+    "events": "Scored<br>events",
+    "top_events": "Top<br>scored",
     "loadable": "Load-<br>able",
     "broken": "Broken<br>chunks",
     "ephys_h": "Ephys<br>hours",
@@ -75,7 +80,8 @@ TABLE_TITLES = {
 #: Narrow fixed widths (px); titles wrap onto two lines via TABLE_CSS.
 TABLE_WIDTHS = {
     "date": 92, "start": 58, "block": 58, "ephys_animals": 58, "good_neurons": 58,
-    "video": 62, "tracked": 66, "annotated": 62, "events": 62, "top_events": 150,
+    "video": 62, "tracked": 66, "feral": 62, "feral_events": 66, "top_feral": 170,
+    "scored": 62, "events": 62, "top_events": 150,
     "loadable": 58, "broken": 62, "ephys_h": 58, "ready": 150, "animals": 170,
 }
 
@@ -189,10 +195,16 @@ class SessionBrowser:
             self.rescan_btn,
             self.status,
             pn.pane.Markdown(
-                "**Video** = 30-min raw chunks in the block · **Tracked** = chunk has "
-                "APT or manual tracking · **Annotated** = ≥1 scored event inside the "
-                "chunk · **Good cells** = manifest quality cells (rate ≥ 0.5 Hz, "
-                "presence ≥ 0.8, CV-ISI ≤ 5). ★ = primary block of the .rec day.",
+                "**Video** = 30-min chunks in the block (raw video, or an APT movie "
+                "whose raw mp4 is missing) · **Tracked** = chunk has APT or manual "
+                "tracking · **FERAL chunks** = automatically annotated by FERAL · "
+                "**FERAL events** = FERAL's paired events in the block window (all "
+                "support levels; *Top* counts reciprocal ones only, ~2× the precision) · "
+                "**Scored** = manually scored events (chunks with ≥1, and events in the "
+                "block window) · **Good cells** = manifest quality cells (rate ≥ 0.5 Hz, "
+                "presence ≥ 0.8, CV-ISI ≤ 5). ★ = primary block of the .rec day. "
+                "FERAL comes from `results/feral_import/` (`python -m "
+                "ingestion.feral_import`).",
                 styles={"font-size": "12px"},
             ),
             width=280,
@@ -277,29 +289,40 @@ class SessionBrowser:
         row = self._index["table"].set_index("recording").loc[rid]
 
         animals = det["animals"]
+        video_only = bool(det.get("video_only"))
         loadable = [a for a in animals if a["loadable"]]
         loadable.sort(key=lambda a: -(a["n_quality_cells"] or -1))
         self.animal_sel.options = [a["animal"] for a in loadable]
         if loadable:
             self.animal_sel.value = loadable[0]["animal"]
         self.explore_btn.disabled = not loadable
-        if not loadable:
+        if video_only:
+            self.explore_btn.name = "No ephys (video only)"
+        elif not loadable:
             reasons = sorted({_status_reason(a) for a in animals}) or ["no animals"]
             self.explore_btn.name = f"Not loadable ({', '.join(reasons)})"
         else:
             self.explore_btn.name = "Explore session ▶"
 
         a, b = det["block_window"]
+        source = det["block_window_source"]
         span = "" if np.isnan(a) else (
             f"{_fmt_clock(a)} – {_fmt_clock(b)} ({(b - a) / 3600:.2f} h"
-            + (", from directory stamp — no sync" if det["block_window_source"] != "sync"
-               else "") + ")")
+            + (", from directory stamp — no sync" if source == "stamp" else "") + ")")
+        where = ("video outside every ephys block" if video_only else
+                 f"block {det['block_index'] + 1} of {det['n_blocks']}"
+                 f"{' (primary)' if det['is_primary'] else ''}")
         header = pn.pane.Markdown(
             f"### {rid}\n"
-            f"{row['date']} · block {det['block_index'] + 1} of {det['n_blocks']}"
-            f"{' (primary)' if det['is_primary'] else ''} · {span}<br>"
+            f"{row['date']} · {where} · {span}<br>"
             f"**{row['video']}** video chunks · **{row['tracked']}** tracked · "
-            f"**{row['annotated']}** annotated · **{row['events']}** events in window"
+            + (f"**{row['feral']}** FERAL-annotated · " if det.get("has_feral") else "")
+            + (f"**{row['gt']}** with manual frame labels · " if row.get("gt") else "")
+            + f"**{row['scored']}** with scored events<br>"
+            f"**{row['events']}** scored events"
+            + (f" · **{row['feral_events']}** FERAL events "
+               f"({row['feral_reciprocal']} reciprocal)" if det.get("has_feral") else "")
+            + (" in these chunks" if video_only else " in the block window")
             + (f" · ⚠ {row['broken']} broken chunk(s)" if row["broken"] else ""),
             sizing_mode="stretch_width",
         )
@@ -313,27 +336,40 @@ class SessionBrowser:
                 "coverage not cached yet (reads every CSV; ~1 min)._",
                 styles={"font-size": "12px"}))]
 
-        neurons = pn.pane.Bokeh(self._neurons_fig(animals), sizing_mode="stretch_width")
+        neurons = (pn.pane.Bokeh(self._neurons_fig(animals), sizing_mode="stretch_width")
+                   if animals else pn.pane.Markdown("_No ephys animals in this row._",
+                                                    sizing_mode="stretch_width"))
         ev_types = det.get("event_types") or {}
-        events_md = pn.pane.Markdown(
-            "**Events in block window**\n\n" + (
-                "\n".join(f"- `{k}` {v}" for k, v in
-                          sorted(ev_types.items(), key=lambda kv: -kv[1])[:10])
-                if ev_types else "_none scored_"),
-            width=200,
-        )
+        fe_types = det.get("feral_event_types") or {}
+        fe_recip = det.get("feral_reciprocal_types") or {}
+        md = f"**Scored events in {'chunks' if video_only else 'block'}**\n\n" + (
+            "\n".join(f"- `{k}` {v}" for k, v in
+                      sorted(ev_types.items(), key=lambda kv: -kv[1])[:10])
+            if ev_types else "_none scored_")
+        if det.get("has_feral"):
+            md += "\n\n**FERAL events** (reciprocal)\n\n" + (
+                "\n".join(f"- `{k}` {v} ({fe_recip.get(k, 0)})" for k, v in
+                          sorted(fe_types.items(), key=lambda kv: -kv[1])[:10])
+                if fe_types else "_none_")
+        events_md = pn.pane.Markdown(md, width=200)
         chunks = pd.DataFrame([c for c in day["chunks"] if c["block"] == rid])
+        if not chunks.empty:
+            chunks = chunks.assign(
+                start=chunks["t0"].map(_fmt_clock),
+                minutes=((chunks["t1"] - chunks["t0"]) / 60).round(1),
+                scored=chunks["n_events"],
+                FERAL=chunks["n_feral"],
+                GT=np.where(chunks["gt"], "yes", ""),
+            )
         chunk_card = pn.Card(
             pn.widgets.Tabulator(
-                chunks.assign(
-                    start=chunks["t0"].map(_fmt_clock),
-                    minutes=((chunks["t1"] - chunks["t0"]) / 60).round(1),
-                )[["key", "start", "minutes", "tracked_by", "n_events", "reason"]]
+                chunks[["key", "start", "minutes", "tracked_by", "FERAL", "scored",
+                        "GT", "reason"]]
                 if not chunks.empty else pd.DataFrame(),
                 show_index=False, disabled=True, layout="fit_data_table",
                 sizing_mode="stretch_width", max_height=260,
             ),
-            title=f"Video chunks in this block ({len(chunks)})",
+            title=f"Video chunks in this {'row' if video_only else 'block'} ({len(chunks)})",
             collapsed=True, sizing_mode="stretch_width",
         )
 
@@ -387,13 +423,17 @@ class SessionBrowser:
                     f"{rid}: {an['n_quality_cells']} good / {an['n_clusters']} clusters, "
                     f"{_fmt_clock(t[0])}–{_fmt_clock(t[1])}")
 
-        # Rows top to bottom: ephys (n_e-1 … 0), video (-1), events (-2),
-        # then per-animal tracking from the cached grid (-3 …).
+        # Rows top to bottom: ephys (n_e-1 … 0), video (-1), scored events (-2),
+        # FERAL events (-3, when the cohort has FERAL), then per-animal tracking
+        # from the cached grid.
+        feral_ev = day.get("feral_events")
+        has_feral = bool(det.get("has_feral"))
         track_rows = []
         if grid is not None:
             edges_h = _hours(grid["edges_epoch"], midnight)
             track_rows = list(zip(grid["animals"], grid["grid"]))
-        y_video, y_events = -1, -2
+        y_video, y_events, y_feral = -1, -2, -3
+        y_track0 = -4 if has_feral else -3
         for c in day["chunks"]:
             if c["broken"]:
                 color, state = C_BROKEN, f"broken: {c['reason']}"
@@ -402,12 +442,19 @@ class SessionBrowser:
             else:
                 color, state = C_UNTRACKED, "not tracked"
             mine = c["block"] == det["recording"]
+            notes = [f"{c['n_events']} scored events"]
+            if c.get("feral"):
+                notes.append(f"{c['n_feral']} FERAL events")
+            if c.get("gt"):
+                notes.append("manual frame labels")
+            if not c.get("raw_video", True):
+                notes.append(c["reason"])
             add(*_hours([c["t0"], c["t1"]], midnight), y_video, color,
-                "video chunk", f"{c['key']}: {state}, {c['n_events']} events"
-                + ("" if c["block"] else " (no ephys block)"),
+                "video chunk", f"{c['key']}: {state}, " + ", ".join(notes)
+                + (" (no ephys block)" if is_video_only(c["block"]) else ""),
                 alpha=1.0 if mine else 0.45, h=0.3)
         for i, (an, values) in enumerate(track_rows):
-            y = -3 - i
+            y = y_track0 - i
             for j, v in enumerate(values):
                 if np.isnan(v):
                     continue
@@ -416,13 +463,15 @@ class SessionBrowser:
                     f"{an} tracked", f"{_fmt_clock(grid['edges_epoch'][j])}: {v:.0%} of frames",
                     h=0.45)
 
-        y_min = -3 - len(track_rows) + 0.5 if track_rows else -2.5
+        y_min = y_track0 - len(track_rows) + 0.5 if track_rows else y_track0 + 0.5
         labels = {n_e - 1 - v: f"{k} · ephys" for k, v in ephys_rows.items()}
         labels[y_video] = "video chunks"
         labels[y_events] = "scored events"
+        if has_feral:
+            labels[y_feral] = "FERAL events"
         for i, (an, values) in enumerate(track_rows):
             pct = np.nanmean(values) if np.isfinite(values).any() else np.nan
-            labels[-3 - i] = f"{an} · tracked {'' if np.isnan(pct) else f'{pct:.0%}'}"
+            labels[y_track0 - i] = f"{an} · tracked {'' if np.isnan(pct) else f'{pct:.0%}'}"
 
         # x extent: everything drawn, padded.
         xs = quads["left"] + quads["right"]
@@ -430,6 +479,8 @@ class SessionBrowser:
             if len(day["events"]) else np.array([])
         if len(ev_h):
             xs += [float(ev_h.min()), float(ev_h.max())]
+        fe_h = _hours(feral_ev["t_epoch"].to_numpy(), midnight) \
+            if has_feral and feral_ev is not None and len(feral_ev) else np.array([])
         lo, hi = (min(xs), max(xs)) if xs else (0, 24)
         pad = max(0.25, 0.03 * (hi - lo))
 
@@ -440,7 +491,8 @@ class SessionBrowser:
             y_range=Range1d(y_min - 0.2, n_e - 0.3),
             tools="xpan,xwheel_zoom,reset", active_scroll="xwheel_zoom",
             toolbar_location="right",
-            title=f"{det['date']} — whole day, selected block shaded",
+            title=f"{det['date']} — whole day, "
+                  + ("video-only chunks opaque" if det.get("video_only") else "selected block shaded"),
         )
         p.xaxis.formatter = _HHMM
         p.xaxis.axis_label = "local time"
@@ -449,7 +501,9 @@ class SessionBrowser:
         p.ygrid.grid_line_color = None
 
         a, b = det["block_window"]
-        if not np.isnan(a):
+        # A video-only row's chunks are spread over the day; they are drawn at
+        # full opacity instead of shading one span.
+        if not np.isnan(a) and not det.get("video_only"):
             p.add_layout(BoxAnnotation(left=_hours(a, midnight).item(),
                                        right=_hours(b, midnight).item(),
                                        fill_color=C_BLOCK, fill_alpha=0.12, level="underlay"))
@@ -466,6 +520,17 @@ class SessionBrowser:
             er = p.segment(x0="x", x1="x", y0=y_events - 0.35, y1=y_events + 0.35,
                            source=ev_src, line_color=C_EVENT, line_alpha=0.35, line_width=1)
             p.add_tools(HoverTool(renderers=[er], tooltips=[("event", "@type @clock")]))
+        if len(fe_h):
+            fe_src = ColumnDataSource({
+                "x": fe_h, "type": feral_ev["type"].astype(str).to_numpy(),
+                "support": feral_ev["support"].astype(str).to_numpy(),
+                "clock": [_fmt_clock(t) for t in feral_ev["t_epoch"].to_numpy()],
+                "alpha": np.where(feral_ev["support"].to_numpy() == "reciprocal", 0.5, 0.12),
+            })
+            fr = p.segment(x0="x", x1="x", y0=y_feral - 0.35, y1=y_feral + 0.35,
+                           source=fe_src, line_color=C_FERAL, line_alpha="alpha", line_width=1)
+            p.add_tools(HoverTool(renderers=[fr],
+                                  tooltips=[("FERAL", "@type @clock (@support)")]))
         return p
 
     def _neurons_fig(self, animals):

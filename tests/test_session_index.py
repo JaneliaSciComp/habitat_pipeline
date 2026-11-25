@@ -125,7 +125,24 @@ def share(tmp_path, monkeypatch):
     monkeypatch.setitem(si.COHORT_CONFIGS, "cohortT", str(config))
     monkeypatch.setattr(si, "_config_file", lambda cohort: config)
     monkeypatch.setattr(si, "CACHE_DIR", tmp_path / "cache")
+    # No FERAL output unless a test writes one.
+    monkeypatch.setattr(si, "FERAL_EVENTS_PATH", tmp_path / "feral" / "feral_dyadic_events.csv")
+    monkeypatch.setattr(si, "FERAL_REPORT_PATH", tmp_path / "feral" / "feral_import_report.json")
     return {"root": root, "config": config, "manifest": manifest, "tmp": tmp_path}
+
+
+def _write_feral(share, rows, gt_movies=()):
+    """FERAL importer output: (movie HHMM, type, start HHMM:SS, support) rows."""
+    out = si.FERAL_EVENTS_PATH
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({
+        "session": [f"cohortT_{DATE}_{m}" for m, *_ in rows],
+        "type": [t for _, t, *_ in rows],
+        "ts_start": [int(_epoch(s) * 1e9) for *_, s, _ in rows],
+        "support": [sup for *_, sup in rows],
+    }).to_csv(out, index=False)
+    si.FERAL_REPORT_PATH.write_text(json.dumps(
+        {"validation_gt": {"movies": {"all": [f"cohortT_{DATE}_{m}" for m in gt_movies]}}}))
 
 
 def _rows(index):
@@ -133,16 +150,17 @@ def _rows(index):
 
 
 class TestCounts:
-    def test_one_row_per_recording_block(self, share):
+    def test_one_row_per_recording_block_plus_video_only(self, share):
         index = si.load_session_index("cohortT", manifest_path=share["manifest"])
-        assert sorted(index["table"]["recording"]) == ["20251216_094334", "20251216_144334"]
+        assert sorted(index["table"]["recording"]) == [
+            "20251216_094334", "20251216_144334", "20251216_video"]
 
-    def test_block_a_video_tracked_annotated(self, share):
+    def test_block_a_video_tracked_scored(self, share):
         row = _rows(si.load_session_index("cohortT", manifest_path=share["manifest"])) \
             .loc["20251216_094334"]
         assert row["video"] == 2
         assert row["tracked"] == 2          # one APT chunk, one manual chunk
-        assert row["annotated"] == 1        # both events fall in the 09:59 chunk
+        assert row["scored"] == 1           # both events fall in the 09:59 chunk
         assert row["broken"] == 0
         assert row["events"] == 2
 
@@ -152,8 +170,14 @@ class TestCounts:
         assert row["video"] == 2
         assert row["tracked"] == 0
         assert row["broken"] == 1
-        assert row["annotated"] == 1
+        assert row["scored"] == 1
         assert row["events"] == 1
+
+    def test_without_feral_output_the_feral_columns_are_empty(self, share):
+        index = si.load_session_index("cohortT", manifest_path=share["manifest"])
+        row = _rows(index).loc["20251216_094334"]
+        assert pd.isna(row["feral"]) and pd.isna(row["feral_events"])
+        assert index["details"]["20251216_094334"]["has_feral"] is False
 
     def test_loose_event_export_is_ignored(self, share):
         index = si.load_session_index("cohortT", manifest_path=share["manifest"])
@@ -161,12 +185,30 @@ class TestCounts:
         assert len(day["events"]) == 3
         assert all(os.path.basename(os.path.dirname(f)) == DATE for f in day["event_files"])
 
-    def test_chunk_outside_every_block_is_unassigned(self, share):
+    def test_chunk_outside_every_block_goes_to_the_video_only_row(self, share):
         index = si.load_session_index("cohortT", manifest_path=share["manifest"])
         blocks = {c["key"]: c["block"] for c in index["days"][DATE]["chunks"]}
-        assert blocks[f"{DATE}_0229"] is None
+        assert blocks[f"{DATE}_0229"] == f"{DATE}_video"
         assert blocks[f"{DATE}_0959"] == "20251216_094334"
         assert blocks[f"{DATE}_1529"] == "20251216_144334"
+
+    def test_video_only_row(self, share):
+        _write_feral(share, [("0229", "EC", "0231", "reciprocal"),
+                             ("0959", "EC", "1001", "reciprocal")])
+        index = si.load_session_index("cohortT", manifest_path=share["manifest"])
+        row = _rows(index).loc[f"{DATE}_video"]
+        assert row["block"] == "video only" and row["ephys_animals"] == 0
+        assert row["video"] == 1 and row["start"] == "02:29"
+        assert row["feral"] == 1 and row["feral_events"] == 1 and row["events"] == 0
+        det = index["details"][f"{DATE}_video"]
+        assert det["video_only"] and det["animals"] == [] and det["sync"] is None
+        assert not index["details"]["20251216_094334"]["video_only"]
+
+    def test_no_video_only_row_when_every_chunk_is_in_a_block(self, share):
+        (share["root"] / "video" / "social_videos" / f"RatCity_{DATE}_0229_40Hz.mp4").unlink()
+        (share["root"] / "video" / "social_videos" / f"RatCity_{DATE}_0229_40Hz_ts.npy").unlink()
+        index = si.load_session_index("cohortT", manifest_path=share["manifest"])
+        assert f"{DATE}_video" not in set(index["table"]["recording"])
 
     def test_neurons_and_loadability(self, share):
         index = si.load_session_index("cohortT", manifest_path=share["manifest"])
@@ -177,6 +219,80 @@ class TestCounts:
         assert animals["rat613"]["loadable"]
         assert not animals["rat615"]["loadable"]
         assert row["ready"] == "outcome"
+
+
+class TestFeral:
+    def test_chunks_and_block_counts(self, share):
+        _write_feral(share, [
+            ("0959", "EC", "1001", "reciprocal"),
+            ("0959", "SN", "1002", "one_sided"),
+            ("1059", "PS", "1101", "reciprocal"),
+            ("1459", "F", "1501", "cross_supported"),
+            ("0229", "EC", "0231", "reciprocal"),       # outside every block
+        ], gt_movies=["0959"])
+        index = si.load_session_index("cohortT", manifest_path=share["manifest"])
+        a = _rows(index).loc["20251216_094334"]
+        assert a["feral"] == 2 and a["feral_events"] == 3 and a["feral_reciprocal"] == 2
+        assert a["gt"] == 1
+        assert a["top_feral"] in ("EC 1, PS 1", "PS 1, EC 1")
+        b = _rows(index).loc["20251216_144334"]
+        assert b["feral"] == 1 and b["feral_events"] == 1 and b["feral_reciprocal"] == 0
+        chunks = {c["key"]: c for c in index["days"][DATE]["chunks"]}
+        assert chunks[f"{DATE}_0959"]["n_feral"] == 2 and chunks[f"{DATE}_0959"]["gt"]
+        assert not chunks[f"{DATE}_1529"]["feral"]
+        assert len(index["days"][DATE]["feral_events"]) == 5
+        det = index["details"]["20251216_094334"]
+        assert det["feral_event_types"] == {"EC": 1, "SN": 1, "PS": 1}
+        assert det["feral_reciprocal_types"] == {"EC": 1, "PS": 1}
+
+    def test_other_cohorts_rows_are_ignored(self, share):
+        out = si.FERAL_EVENTS_PATH
+        out.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame({"session": [f"cohortX_{DATE}_0959"], "type": ["EC"],
+                      "ts_start": [int(_epoch("1001") * 1e9)], "support": ["reciprocal"]}) \
+            .to_csv(out, index=False)
+        row = _rows(si.load_session_index("cohortT", manifest_path=share["manifest"])) \
+            .loc["20251216_094334"]
+        assert pd.isna(row["feral"])
+
+    def test_reimport_rebuilds_the_index(self, share):
+        first = si.load_session_index("cohortT", manifest_path=share["manifest"])
+        _write_feral(share, [("0959", "EC", "1001", "reciprocal")])
+        second = si.load_session_index("cohortT", manifest_path=share["manifest"])
+        assert second["meta"]["built_at"] > first["meta"]["built_at"]
+        assert _rows(second).loc["20251216_094334", "feral_events"] == 1
+
+
+class TestAptOnlyChunks:
+    def _add_apt_movie(self, share, hhmm, with_clock=True):
+        d = share["root"] / "apt" / f"cohortT_{DATE}_{hhmm}"
+        d.mkdir(parents=True)
+        (d / "solution_keypoints.csv").write_text("group id t y x tracklet_id kp0_y kp0_x\n")
+        if with_clock:
+            ts = ((_epoch(hhmm) + 5 + np.arange(1800)) * 1e9).astype(np.int64)
+            np.save(d / f"cohortT_{DATE}_{hhmm}_ts.npy", ts)
+
+    def test_apt_movie_without_raw_mp4_becomes_a_tracked_chunk(self, share):
+        self._add_apt_movie(share, "1129")
+        index = si.load_session_index("cohortT", manifest_path=share["manifest"])
+        row = _rows(index).loc["20251216_094334"]
+        assert row["video"] == 3 and row["tracked"] == 3
+        chunk = {c["key"]: c for c in index["days"][DATE]["chunks"]}[f"{DATE}_1129"]
+        assert not chunk["raw_video"] and not chunk["broken"]
+        assert chunk["t0"] == pytest.approx(_epoch("1129") + 5)
+        assert "apt_ts_npy" in chunk["reason"]
+
+    def test_without_a_clock_the_directory_stamp_places_it(self, share):
+        self._add_apt_movie(share, "1129", with_clock=False)
+        index = si.load_session_index("cohortT", manifest_path=share["manifest"])
+        chunk = {c["key"]: c for c in index["days"][DATE]["chunks"]}[f"{DATE}_1129"]
+        assert chunk["t0"] == pytest.approx(_epoch("1129"))
+        assert "directory stamp" in chunk["reason"]
+
+    def test_raw_chunk_is_not_duplicated(self, share):
+        index = si.load_session_index("cohortT", manifest_path=share["manifest"])
+        keys = [c["key"] for c in index["days"][DATE]["chunks"]]
+        assert keys.count(f"{DATE}_0959") == 1
 
 
 class TestCache:
@@ -262,4 +378,5 @@ class TestManifestFailure:
     def test_missing_manifest_still_builds(self, share):
         share["manifest"].unlink()
         index = si.load_session_index("cohortT", manifest_path=share["manifest"])
-        assert set(index["table"]["manifest"]) == {"missing"}
+        blocks = index["table"][~index["table"]["recording"].map(si.is_video_only)]
+        assert set(blocks["manifest"]) == {"missing"}

@@ -16,16 +16,30 @@ Sources, cheapest first:
   the canonical event CSV via :func:`get_event_files_by_date`, restricted to a
   date-named directory (HZ-DATA-007).
 
+- FERAL automatic annotations: the importer's output
+  ``results/feral_import/feral_dyadic_events.csv`` (``python -m
+  ingestion.feral_import``), whose ``session`` column is the movie name
+  ``<cohort>_<date>_<HHMM>``, plus the importer report's list of movies that
+  carry manual frame labels (GT). Absent file: FERAL columns stay empty.
+
 Definitions the table uses:
 
+- a video chunk is a raw ``social_videos`` chunk, or an APT movie whose raw mp4
+  is missing (9 in cohort 7); the latter is placed by the APT frame clock
+  (:func:`video.tracking_import.apt_frame_timestamp_candidates`);
 - a video chunk is **tracked** when an APT export (``solution_keypoints.csv``,
   or the older ``TQT_named.csv``) exists for the
   same ``<date>_<HHMM>``, or a mask-metrics file's ``_ts.npy`` span overlaps it;
-- a chunk is **annotated** when at least one scored event's ``ts_start`` falls
-  inside its span;
+- a chunk is **scored** when at least one manually scored event's ``ts_start``
+  falls inside its span;
+- a chunk is **FERAL-annotated** when FERAL's output has events for that movie,
+  and **GT** when the movie carries manual frame labels;
+- block event counts (scored and FERAL) are events whose ``ts_start`` falls in
+  the block's wall-clock window;
 - a chunk belongs to the block whose ephys window (mapped to wall-clock through
-  that block's sync) it overlaps most. A chunk that overlaps no block is kept
-  on the day timeline but counted in no row.
+  that block's sync) it overlaps most. Chunks that overlap no block form one
+  **video-only** row per day (id ``<date>_video``, no animals), whose events
+  are those starting inside its chunks.
 
 The built index is pickled to ``.gui_cache/session_browser/``. It is rebuilt
 when the manifest or the cohort config changes, or on ``refresh=True``. The
@@ -60,12 +74,16 @@ from ingestion.data_paths import (
 
 logger = logging.getLogger(__name__)
 
-INDEX_VERSION = 1
+#: v2: FERAL annotation columns, APT-only chunks, scored/annotated split.
+INDEX_VERSION = 2
 TIMELINE_VERSION = 1
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE_DIR = REPO_ROOT / ".gui_cache" / "session_browser"
 DEFAULT_MANIFEST_PATH = REPO_ROOT / "discovery" / "capability_manifest.json"
+#: Written by ``python -m ingestion.feral_import``; read only.
+FERAL_EVENTS_PATH = REPO_ROOT / "results" / "feral_import" / "feral_dyadic_events.csv"
+FERAL_REPORT_PATH = FERAL_EVENTS_PATH.with_name("feral_import_report.json")
 
 #: Cohort name (as the manifest spells it) -> config file.
 COHORT_CONFIGS = {
@@ -191,8 +209,12 @@ class VideoChunk:
     reason: str = ""
     tracked: bool = False
     tracked_by: str = ""    # 'APT' | 'manual' | ''
-    n_events: int = 0
+    n_events: int = 0       # manually scored events starting in the chunk
     block: Optional[str] = None
+    raw_video: bool = True  # False: APT movie whose raw mp4 is missing
+    feral: bool = False     # FERAL produced events for this movie
+    n_feral: int = 0
+    gt: bool = False        # the movie carries manual frame labels
 
 
 def scan_video_chunks(config: Mapping[str, Any],
@@ -264,6 +286,61 @@ def scan_video_chunks(config: Mapping[str, Any],
 # Tracking + events per date
 # ---------------------------------------------------------------------------
 
+def apt_chunk_files(files: Sequence[Path]) -> Dict[str, Path]:
+    """``{'<date>_<HHMM>': APT file}``, keyed by the chunk directory's stamp."""
+    out: Dict[str, Path] = {}
+    for path in map(Path, files):
+        if not is_apt_tracking_file(path):
+            continue
+        for part in (path.parent.name, path.parent.parent.name):
+            m = _DIR_CHUNK_RE.search(part)
+            if m:
+                out.setdefault(f"{m.group(1)}_{m.group(2)}", path)
+                break
+    return out
+
+
+def apt_only_chunk(key: str, apt_file: Path, config: Mapping[str, Any],
+                   span_cache: Dict[str, Any]) -> VideoChunk:
+    """A chunk for an APT movie whose raw ``social_videos`` mp4 is missing.
+
+    Its span comes from the APT frame clock (real ``<movie>_ts.npy`` or the
+    FERAL-anchored rebuild), else the directory stamp + 30 min.
+    """
+    from video.tracking_import import apt_frame_timestamp_candidates
+
+    date, hhmm = key.split("_")
+    t0 = t1 = None
+    n = 0
+    source = "directory stamp"
+    try:
+        candidates = apt_frame_timestamp_candidates(apt_file, dict(config))
+    except Exception as exc:
+        logger.debug("no APT clock candidates for %s: %s", apt_file, exc)
+        candidates = []
+    for ts_path, ts_source in candidates:
+        sig = _file_sig(ts_path)
+        if sig[1] < 0:
+            continue
+        cached = span_cache.get(str(ts_path))
+        if cached and cached[0] == sig[1] and cached[1] == sig[2]:
+            t0, t1, n = cached[2], cached[3], cached[4]
+        else:
+            t0, t1, n = npy_first_last(ts_path)
+            span_cache[str(ts_path)] = [sig[1], sig[2], t0, t1, n]
+        if t0 is not None and n >= 2:
+            source = ts_source
+            break
+    if t0 is None or t1 is None or n < 2:
+        t0 = _stamp_epoch(date, hhmm)
+        t1, n = t0 + NOMINAL_CHUNK_SECONDS, 0
+    else:
+        t0, t1 = _to_epoch_seconds(t0), _to_epoch_seconds(t1)
+    return VideoChunk(key=key, date=date, path=str(apt_file), size=0, t0=t0, t1=t1,
+                      n_frames=n, broken=False, raw_video=False,
+                      reason=f"no raw mp4; span from {source}")
+
+
 def tracking_spans(files: Sequence[Path],
                    span_cache: Dict[str, Any]) -> Tuple[set, List[Tuple[float, float]]]:
     """``(apt_chunk_keys, manual_epoch_spans)`` for one date's tracking files.
@@ -272,16 +349,11 @@ def tracking_spans(files: Sequence[Path],
     ``<date>_<HHMM>`` (reading their timestamps would mean reading a ~100 MB
     CSV). Mask-metrics files are matched by their sibling ``_ts.npy`` span.
     """
-    apt_keys = set()
+    apt_keys = set(apt_chunk_files(files))
     manual = []
     for path in files:
         path = Path(path)
         if is_apt_tracking_file(path):
-            for part in (path.parent.name, path.parent.parent.name):
-                m = _DIR_CHUNK_RE.search(part)
-                if m:
-                    apt_keys.add(f"{m.group(1)}_{m.group(2)}")
-                    break
             continue
         if "_mask_metrics" in path.stem:
             ts_path = path.parent / f"{path.stem.replace('_mask_metrics', '_ts')}.npy"
@@ -337,6 +409,93 @@ def read_event_times(files: Sequence[Path]) -> pd.DataFrame:
         return pd.DataFrame({"t_epoch": np.array([], dtype=float), "type": []})
     out = pd.concat(frames, ignore_index=True).dropna(subset=["t_epoch"])
     return out.sort_values("t_epoch").reset_index(drop=True)
+
+
+_FERAL_EMPTY = {"t_epoch": pd.Series([], dtype=float), "type": pd.Series([], dtype=str),
+                "support": pd.Series([], dtype=str), "key": pd.Series([], dtype=str)}
+
+
+def read_feral_events(path: Optional[Path], cohort: str) -> Optional[pd.DataFrame]:
+    """``(t_epoch, type, support, key)`` for the cohort's FERAL events.
+
+    ``key`` is the movie's ``<date>_<HHMM>``. Returns None when the importer's
+    output is absent or holds no movie of *cohort*, so the table can show
+    "no FERAL" rather than zero.
+    """
+    path = Path(path) if path else None
+    if path is None or not path.is_file():
+        return None
+    try:
+        df = pd.read_csv(path, usecols=["session", "type", "ts_start", "support"])
+    except Exception as exc:
+        logger.warning("could not read FERAL events %s: %s", path, exc)
+        return None
+    prefix = f"{cohort}_"
+    df = df[df["session"].astype(str).str.startswith(prefix)]
+    if df.empty:
+        return None
+    t = pd.to_numeric(df["ts_start"], errors="coerce").to_numpy(dtype=np.float64)
+    out = pd.DataFrame({
+        "t_epoch": np.where(t > 1e12, t / 1e9, t),
+        "type": df["type"].astype(str).to_numpy(),
+        "support": df["support"].astype(str).to_numpy(),
+        "key": df["session"].astype(str).str[len(prefix):].to_numpy(),
+    }).dropna(subset=["t_epoch"])
+    return out.sort_values("t_epoch").reset_index(drop=True)
+
+
+def feral_gt_keys(report_path: Optional[Path], cohort: str) -> set:
+    """``<date>_<HHMM>`` of the movies with manual frame labels, from the importer report."""
+    try:
+        report = json.loads(Path(report_path).read_text())
+        movies = report["validation_gt"]["movies"]["all"]
+    except Exception:
+        return set()
+    prefix = f"{cohort}_"
+    return {m[len(prefix):] for m in movies if str(m).startswith(prefix)}
+
+
+def _type_counts(types: pd.Series, n: int = 3) -> str:
+    return ", ".join(f"{k} {v}" for k, v in types.value_counts().head(n).items())
+
+
+def video_only_id(date: str) -> str:
+    """Row id for a day's chunks that fall outside every ephys block."""
+    return f"{date}_video"
+
+
+def is_video_only(row_id: Optional[str]) -> bool:
+    return bool(row_id) and str(row_id).endswith("_video")
+
+
+def _video_and_event_columns(chunks: Sequence["VideoChunk"], events: pd.DataFrame,
+                             ev_mask: np.ndarray, feral: pd.DataFrame,
+                             fe_mask: np.ndarray, has_feral: bool
+                             ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Table columns and detail fields for a row's chunks and events."""
+    types = events.loc[ev_mask, "type"].value_counts()
+    fe = feral[fe_mask]
+    fe_recip = fe[fe["support"] == "reciprocal"]
+    cols = {
+        "video": len(chunks),
+        "tracked": sum(c.tracked for c in chunks),
+        "feral": sum(c.feral for c in chunks) if has_feral else None,
+        "gt": sum(c.gt for c in chunks),
+        "scored": sum(c.n_events > 0 for c in chunks),
+        "broken": sum(c.broken for c in chunks),
+        "events": int(np.count_nonzero(ev_mask)),
+        "top_events": ", ".join(f"{k} {v}" for k, v in types.head(3).items()),
+        "feral_events": len(fe) if has_feral else None,
+        "feral_reciprocal": len(fe_recip) if has_feral else None,
+        "top_feral": _type_counts(fe_recip["type"]),
+    }
+    det = {
+        "event_types": types.to_dict(),
+        "has_feral": has_feral,
+        "feral_event_types": fe["type"].value_counts().to_dict(),
+        "feral_reciprocal_types": fe_recip["type"].value_counts().to_dict(),
+    }
+    return cols, det
 
 
 # ---------------------------------------------------------------------------
@@ -455,6 +614,8 @@ def _expected_meta(cohort: str, manifest_path: Optional[Path]) -> Dict[str, Any]
         "cohort": cohort,
         "config_sha256": _sha256(_config_file(cohort)),
         "manifest_mtime": mpath.stat().st_mtime if mpath.exists() else None,
+        # Re-running the FERAL importer rebuilds the index.
+        "feral_sig": _file_sig(FERAL_EVENTS_PATH)[1:],
     }
 
 
@@ -516,6 +677,15 @@ def build_session_index(cohort: str, manifest_path: Optional[Path] = None,
     say("scanning raw video chunks…")
     chunks = scan_video_chunks(config, span_cache)
 
+    say("reading FERAL annotations…")
+    feral = read_feral_events(FERAL_EVENTS_PATH, cohort)
+    has_feral = feral is not None
+    if feral is None:
+        feral = pd.DataFrame(_FERAL_EMPTY)
+    feral_keys = set(feral["key"])
+    feral_per_key = feral["key"].value_counts().to_dict()
+    gt_keys = feral_gt_keys(FERAL_REPORT_PATH, cohort) if has_feral else set()
+
     animals_by_rec: Dict[str, List[str]] = {}
     primary_by_rec: Dict[str, bool] = {}
     for rid, grp in recs.groupby("session") if not recs.empty else []:
@@ -527,7 +697,8 @@ def build_session_index(cohort: str, manifest_path: Optional[Path] = None,
             animals_by_rec[rid] = sorted((rec.get("ephys") or {}).get("animals") or [])
             primary_by_rec[rid] = bool((rec.get("recording") or {}).get("is_primary"))
 
-    dates = sorted({rid[:8] for rid in animals_by_rec} | {c.date for c in chunks})
+    dates = sorted({rid[:8] for rid in animals_by_rec} | {c.date for c in chunks}
+                   | {k[:8] for k in feral_keys})
     event_dates = _event_dates(config)
 
     days: Dict[str, Dict[str, Any]] = {}
@@ -545,14 +716,24 @@ def build_session_index(cohort: str, manifest_path: Optional[Path] = None,
         event_files = canonical_event_files(date, config) if date in event_dates else []
         events = read_event_times(event_files)
         ev_t = events["t_epoch"].to_numpy()
+        day_feral = feral[feral["key"].str.startswith(date)].reset_index(drop=True)
+        fe_t = day_feral["t_epoch"].to_numpy()
 
         day_chunks = [c for c in chunks if c.date == date]
+        known = {c.key for c in day_chunks}
+        apt_files = apt_chunk_files(tracking_files)
+        extra = [apt_only_chunk(k, apt_files[k], config, span_cache)
+                 for k in sorted(set(apt_files) - known)]
+        day_chunks = sorted(day_chunks + extra, key=lambda c: c.key)
         for c in day_chunks:
             if c.key in apt_keys:
                 c.tracked, c.tracked_by = True, "APT"
             elif any(min(c.t1, b) - max(c.t0, a) > 60 for a, b in manual_spans):
                 c.tracked, c.tracked_by = True, "manual"
             c.n_events = int(np.count_nonzero((ev_t >= c.t0) & (ev_t < c.t1)))
+            c.feral = c.key in feral_keys
+            c.n_feral = int(feral_per_key.get(c.key, 0))
+            c.gt = c.key in gt_keys
 
         rids = sorted(r for r in animals_by_rec if r[:8] == date)
         stamps = []
@@ -570,13 +751,14 @@ def build_session_index(cohort: str, manifest_path: Optional[Path] = None,
                 ov = min(c.t1, b) - max(c.t0, a)
                 if ov > best_ov:
                     best, best_ov = rid, ov
-            c.block = best
+            c.block = best or video_only_id(date)
 
         days[date] = {
             "date": date,
             "chunks": [asdict(c) for c in day_chunks],
             "events": events,
             "event_files": [str(f) for f in event_files],
+            "feral_events": day_feral[["t_epoch", "type", "support"]],
             "tracking_files": [str(f) for f in tracking_files],
             "tracking_signature": [_file_sig(Path(f)) for f in tracking_files],
             "manual_spans": manual_spans,
@@ -590,7 +772,8 @@ def build_session_index(cohort: str, manifest_path: Optional[Path] = None,
             mine = [c for c in day_chunks if c.block == rid]
             a, b, how = windows[rid]
             in_block = (ev_t >= a) & (ev_t <= b)
-            types = events.loc[in_block, "type"].value_counts()
+            video_cols, video_det = _video_and_event_columns(
+                mine, events, in_block, day_feral, (fe_t >= a) & (fe_t <= b), has_feral)
             loaded = [x for x in animals if x["n_quality_cells"] is not None]
             good = [x["n_quality_cells"] for x in loaded]
             ready = ((record or {}).get("analysis_readiness") or {})
@@ -606,12 +789,7 @@ def build_session_index(cohort: str, manifest_path: Optional[Path] = None,
                 "min_good": int(min(good)) if good else None,
                 "ephys_h": round(max((x["window_hours"] or 0) for x in animals), 2)
                 if any(x["window_hours"] for x in animals) else None,
-                "video": len(mine),
-                "tracked": sum(c.tracked for c in mine),
-                "annotated": sum(c.n_events > 0 for c in mine),
-                "broken": sum(c.broken for c in mine),
-                "events": int(in_block.sum()),
-                "top_events": ", ".join(f"{k} {v}" for k, v in types.head(3).items()),
+                **video_cols,
                 "sync": ("ok" if block_sync(record) else "—") if record else "?",
                 "ready": ", ".join(tag for key, tag in READY_TAGS.items()
                                    if (ready.get(key) or {}).get("testable")),
@@ -628,14 +806,51 @@ def build_session_index(cohort: str, manifest_path: Optional[Path] = None,
                 "animals": animals,
                 "block_window": [a, b],
                 "block_window_source": how,
-                "event_types": types.to_dict(),
+                **video_det,
+                "video_only": False,
                 "sync": asdict(block_sync(record)) if block_sync(record) else None,
+            }
+
+        # Chunks outside every ephys block: one "video only" row per day, so
+        # tracked/annotated video without ephys still shows in the table.
+        # Its events are those starting inside its chunks (not a window), so
+        # nothing is counted in both this row and a block row.
+        vid = video_only_id(date)
+        mine = [c for c in day_chunks if c.block == vid]
+        if mine:
+            in_vid = np.zeros(len(ev_t), dtype=bool)
+            fe_vid = np.zeros(len(fe_t), dtype=bool)
+            for c in mine:
+                in_vid |= (ev_t >= c.t0) & (ev_t < c.t1)
+                fe_vid |= (fe_t >= c.t0) & (fe_t < c.t1)
+            video_cols, video_det = _video_and_event_columns(
+                mine, events, in_vid, day_feral, fe_vid, has_feral)
+            first = min(c.t0 for c in mine)
+            rows.append({
+                "recording": vid,
+                "date": f"{date[:4]}-{date[4:6]}-{date[6:]}",
+                "start": datetime.fromtimestamp(first).strftime("%H:%M"),
+                "block": "video only",
+                "ephys_animals": 0, "loadable": None, "good_neurons": None,
+                "min_good": None, "ephys_h": None,
+                **video_cols,
+                "sync": "—", "ready": "", "animals": "", "manifest": "",
+            })
+            details[vid] = {
+                "recording": vid, "date": date, "block_index": len(rids),
+                "n_blocks": len(rids), "is_primary": False, "animals": [],
+                "block_window": [first, max(c.t1 for c in mine)],
+                "block_window_source": "video",
+                **video_det,
+                "video_only": True,
+                "sync": None,
             }
 
     table = pd.DataFrame(rows)
     if not table.empty:
         table = table.sort_values("recording", ascending=False).reset_index(drop=True)
-        for col in ("loadable", "good_neurons", "min_good"):
+        for col in ("loadable", "good_neurons", "min_good", "feral",
+                    "feral_events", "feral_reciprocal"):
             table[col] = table[col].astype("Int64")   # NaN would otherwise force floats
     return {
         "cohort": cohort,

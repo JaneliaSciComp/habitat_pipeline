@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""
+Per-cell opponent-identity decoding accuracy for every animal-recording with
+annotated encounters, one histogram per animal/recording.
+
+The decoder is the published one, ``decode_opponent_identity_population``:
+per-cell LDA, quality cells, ``EC`` (encounter) events aligned to onset, window
+(-1, 2) s in 0.5 s bins, ``StratifiedKFold(5, shuffle=True, random_state=42)``,
+top 2 opponents by surviving event count, >= 5 events per opponent. No
+permutations are run: this is a description of the per-cell distributions,
+not a significance test.
+
+**Event source per date** (``--source auto``, the default):
+
+* the date's canonical scored file (``<date>_behavior_event_df.csv``) when the
+  resolver finds one -- cohort 7 ``20251216`` and cohort 9 ``20260929``;
+* otherwise FERAL's automatic events (``results/feral_import/
+  feral_dyadic_events.csv``) restricted to ``support == 'reciprocal'``.
+
+``--source feral`` uses FERAL reciprocal events on every cohort-7 date
+(including 20251216); ``--source manual`` uses scored files only.
+
+**Holdout:** every target goes through ``LabNotebook.assert_not_held_out``
+before any data is read. Reserved days (cohort 7 Dec 12/15/19/22 as of
+2026-11-30) are skipped and listed, never decoded.
+
+Outputs in ``--out_dir`` (default ``results/event_decoding/all_sessions``):
+
+* ``<cohort>_ec_top2_<metric>_grid.png/.pdf`` -- one panel per
+  animal/recording (rows = recordings, columns = animals);
+* ``per_group/ec_top2_<animal>_<recording>.png`` -- accuracy (against the
+  majority-class rate) beside balanced accuracy (against 1/2);
+* ``ec_top2_summary.csv`` -- one row per group, including the failures.
+
+Plain accuracy must be read against each group's majority-class rate, not 0.5
+(CLAUDE.md); balanced accuracy's chance genuinely is 0.5. Both lines are drawn.
+The cohort-7 Dec-16 identity result failed time-in-session controls
+(15-min block shuffle, contiguous folds), and these folds are the shuffled
+published ones, so a right-shifted distribution here is not evidence of
+identity coding by itself.
+
+Example
+-------
+::
+
+    python analysis/event_decoding/plot_all_sessions_accuracy.py --jobs 6
+"""
+
+from __future__ import annotations
+
+import argparse
+import pickle
+import sys
+import traceback
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from analysis.event_decoding import plot_decoding_accuracy_violins as violins  # noqa: E402
+
+FERAL_EVENTS = REPO_ROOT / "results" / "feral_import" / "feral_dyadic_events.csv"
+SESSION_INDEX = REPO_ROOT / ".gui_cache" / "session_browser" / "index_cohort7.pkl"
+
+#: Cohort 9: the only recording with both timestamps.dat and scored events.
+COHORT9_TARGETS = [("rat4678", "20260929_095542"), ("rat4679", "20260929_095542"),
+                   ("rat5675", "20260929_095542")]
+COHORT9_CONFIG = "config/cohort9_paths.json"
+
+BAR_COLOR = "#2a78d6"
+INK = "#0b0b0b"
+INK_SECONDARY = "#52514e"
+INK_MUTED = "#8a8980"
+BASELINE_COLOR = "#d1352b"
+BINS = np.linspace(0.0, 1.0, 41)
+METRICS = {"accuracy": "Accuracy", "balanced_accuracy": "Balanced accuracy"}
+
+
+# ---------------------------------------------------------------------------
+# Targets
+# ---------------------------------------------------------------------------
+
+def cohort7_targets() -> List[Tuple[str, str]]:
+    """Loadable cohort-7 animal-recordings with quality cells (session index)."""
+    with open(SESSION_INDEX, "rb") as fh:
+        idx = pickle.load(fh)
+    out = []
+    for rec, det in idx["details"].items():
+        for a in det.get("animals") or []:
+            if a.get("loadable") and (a.get("n_quality_cells") or 0) > 0:
+                out.append((a["animal"], rec))
+    return sorted(out, key=lambda x: (x[1], x[0]))
+
+
+def split_held_out(targets: List[Tuple[str, str, Optional[str]]]):
+    """(allowed, held_out) by the lab-notebook registry; nothing is read first."""
+    from database.lab_notebook import HoldoutViolation, LabNotebook
+
+    nb = LabNotebook()
+    allowed, held = [], []
+    for animal, rec, cfg in targets:
+        try:
+            nb.assert_not_held_out(rec, animal.replace("rat", ""), purpose="exploratory",
+                                   multi_animal=False)
+            allowed.append((animal, rec, cfg))
+        except HoldoutViolation as exc:
+            held.append((animal, rec, str(exc).splitlines()[0][:120]))
+    return allowed, held
+
+
+# ---------------------------------------------------------------------------
+# One group (runs in a worker process)
+# ---------------------------------------------------------------------------
+
+def _load_events(dm, source: str):
+    """Return (BehavioralEventsData, label) for this recording's date."""
+    from ingestion.feral_import import load_feral_events
+    from video.behavioral_events import load_behavioral_events
+
+    scored = dm.get_behavioral_event_files() if source in ("auto", "manual") else []
+    if scored:
+        return (load_behavioral_events(scored, session_id=dm.session_id),
+                f"scored ({Path(scored[0]).name})")
+    if source == "manual":
+        raise ValueError("no scored event file for this date")
+    return (load_feral_events(FERAL_EVENTS, date=dm.session_id[:8],
+                              min_support="reciprocal", session_id=dm.session_id),
+            "FERAL reciprocal")
+
+
+def run_one(animal: str, rec: str, config_path: Optional[str], params: Dict,
+            cache_dir: str, force: bool) -> Dict:
+    cache_file = Path(cache_dir) / violins._cache_key(animal, rec, params)
+    if cache_file.exists() and not force:
+        return violins._load_result_pickle(cache_file)
+    try:
+        from analysis.event_decoding.decode_opponent_identity import (
+            decode_opponent_identity_population)
+        from ingestion.data_paths import DataStorageManager
+        from ingestion.ephys_sync import DataSyncManager
+        from ingestion.kilosort_data_import import load_kilosort_data
+
+        dm = DataStorageManager(animal.replace("rat", ""), rec, config_path=config_path)
+        behavior, source_label = _load_events(dm, params["source"])
+        ks = load_kilosort_data(dm.get_kilosort_path())
+        sync = DataSyncManager(dm, dio_channel=1)
+        behavior.synchronize_with_ephys(sync, create_new_columns=True)
+        res = decode_opponent_identity_population(
+            ks_data=ks, behavior_data=behavior, animal_of_interest=animal.replace("rat", ""),
+            behavior_type="EC", use_quality_cells=True, alignment="start",
+            time_window=tuple(params["time_window"]), time_bin_size=params["time_bin_size"],
+            cv_folds=params["cv_folds"], min_events_per_class=params["min_events_per_class"],
+            max_opponents=2, n_shuffles=0, seed=0)
+        res["_group"] = {"animal_id": animal, "session_id": rec, "recording_id": dm.recording_id,
+                         "config_path": config_path, "event_source": source_label}
+    except Exception as exc:  # noqa: BLE001 - one recording must not stop the rest
+        res = {"status": "failed", "error": repr(exc), "traceback": traceback.format_exc()}
+    res.setdefault("_group", {"animal_id": animal, "session_id": rec,
+                              "config_path": config_path})
+    # Deterministic outcomes (success, or "not enough events") are cached;
+    # load errors are retried next run.
+    err = str(res.get("error", ""))
+    if res.get("status") == "success" or "event" in err.lower() or "classes" in err.lower():
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(cache_file, "wb") as fh:
+            pickle.dump(res, fh)
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Summaries and plots
+# ---------------------------------------------------------------------------
+
+def summarize_group(res: Dict) -> Dict:
+    g = res.get("_group", {})
+    row = {"animal": g.get("animal_id"), "recording": g.get("session_id"),
+           "cohort": "cohort9" if g.get("config_path") == COHORT9_CONFIG else "cohort7",
+           "event_source": g.get("event_source"), "status": res.get("status")}
+    if res.get("status") != "success":
+        row["error"] = str(res.get("error"))[:200]
+        return row
+    cr = res["cell_results"]
+    cells = list(res["successful_cells"])
+    bs = res["behavioral_summary"]
+    counts = {str(k): int(v) for k, v in bs["class_counts"].items()}
+    for m in METRICS:
+        v = np.array([cr[c].get(m, np.nan) for c in cells], dtype=float)
+        row[m] = v[np.isfinite(v)]
+    acc, bal = row["accuracy"], row["balanced_accuracy"]
+    majority = float(res.get("population_baseline_accuracy", np.nan))
+    row.update({
+        "n_cells": int(bal.size), "n_events": int(bs["n_events"]),
+        "opponents": " v ".join(f"{k} {n}" for k, n in counts.items()),
+        "majority_baseline": majority,
+        "mean_accuracy": float(np.mean(acc)) if acc.size else np.nan,
+        "frac_accuracy_above_majority": float(np.mean(acc > majority)) if acc.size else np.nan,
+        "mean_balanced_accuracy": float(np.mean(bal)) if bal.size else np.nan,
+        "median_balanced_accuracy": float(np.median(bal)) if bal.size else np.nan,
+        "frac_balanced_above_0p5": float(np.mean(bal > 0.5)) if bal.size else np.nan,
+        "frac_balanced_ge_0p65": float(np.mean(bal >= 0.65)) if bal.size else np.nan,
+    })
+    return row
+
+
+def _style(ax) -> None:
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(INK_MUTED)
+        ax.spines[side].set_linewidth(0.6)
+    ax.tick_params(colors=INK_SECONDARY, labelsize=6, width=0.6, length=2)
+    ax.set_xlim(0, 1)
+
+
+def _hist(ax, values: np.ndarray, baseline: float, baseline_label: str) -> None:
+    ax.hist(values, bins=BINS, color=BAR_COLOR, edgecolor="white", linewidth=0.4)
+    ax.axvline(baseline, color=BASELINE_COLOR, lw=0.9, ls="--")
+    ax.axvline(np.mean(values), color=INK, lw=0.9)
+    ax.text(0.02, 0.97, f"mean {np.mean(values):.2f}\n{baseline_label} {baseline:.2f}",
+            transform=ax.transAxes, va="top", ha="left", fontsize=5.5, color=INK_SECONDARY)
+    _style(ax)
+
+
+def _metric_baseline(row: Dict, metric: str) -> Tuple[float, str]:
+    if metric == "balanced_accuracy":
+        return 0.5, "chance"
+    return row["majority_baseline"], "majority"
+
+
+def grid_figure(rows: List[Dict], metric: str, cohort: str, held: List[Tuple]) -> plt.Figure:
+    recs = sorted({r["recording"] for r in rows})
+    animals = sorted({r["animal"] for r in rows})
+    by = {(r["recording"], r["animal"]): r for r in rows}
+    fig, axes = plt.subplots(len(recs), len(animals), squeeze=False,
+                             figsize=(1.9 * len(animals) + 0.6, 1.25 * len(recs) + 0.9))
+    for i, rec in enumerate(recs):
+        # Row label in the figure margin, so it survives an empty first column.
+        axes[i][0].text(-0.32, 0.5, rec, transform=axes[i][0].transAxes, rotation=90,
+                        ha="center", va="center", fontsize=6, color=INK)
+        for j, animal in enumerate(animals):
+            ax = axes[i][j]
+            r = by.get((rec, animal))
+            if r is None or r.get("status") != "success" or r["n_cells"] == 0:
+                ax.axis("off")
+                if r is not None:
+                    reason = r.get("error", "no cells")
+                    reason = ("no EC events" if "No events" in reason else
+                              "< 2 opponents with >= 5 EC" if "classes" in reason.lower() else
+                              reason.split("(")[0][:28])
+                    ax.text(0.5, 0.5, f"{animal}\n{reason}", ha="center", va="center",
+                            fontsize=5.5, color=INK_MUTED, transform=ax.transAxes)
+                continue
+            base, label = _metric_baseline(r, metric)
+            _hist(ax, r[metric], base, label)
+            src = "scored" if str(r["event_source"]).startswith("scored") else "FERAL"
+            ax.set_title(f"{animal}  {r['n_cells']} cells, {src}\n{r['opponents']}",
+                         fontsize=5.5, color=INK, pad=2)
+            if i == len(recs) - 1:
+                ax.set_xlabel(METRICS[metric], fontsize=6, color=INK_SECONDARY)
+    held_txt = ""
+    if held:
+        days = sorted({h[1][:8] for h in held})
+        held_txt = f"   Held-out days not decoded: {', '.join(days)}."
+    fig.suptitle(f"{cohort}: per-cell {METRICS[metric].lower()}, encounter (EC) events, "
+                 f"top-2 opponents (blue bars = cells; black = mean; red dashed = "
+                 f"{'chance 0.5' if metric == 'balanced_accuracy' else 'majority-class rate'})"
+                 + held_txt, fontsize=7, color=INK, x=0.01, ha="left")
+    fig.tight_layout(rect=(0, 0, 1, 0.985))
+    return fig
+
+
+def group_figure(r: Dict) -> plt.Figure:
+    fig, axes = plt.subplots(1, 2, figsize=(5.2, 2.1))
+    for ax, metric in zip(axes, METRICS):
+        base, label = _metric_baseline(r, metric)
+        _hist(ax, r[metric], base, label)
+        ax.set_xlabel(METRICS[metric], fontsize=7, color=INK_SECONDARY)
+    axes[0].set_ylabel("Cells", fontsize=7, color=INK_SECONDARY)
+    fig.suptitle(f"{r['animal']} {r['recording']}: EC top-2 opponents ({r['opponents']}), "
+                 f"{r['n_cells']} quality cells, events: {r['event_source']}",
+                 fontsize=7, color=INK)
+    fig.tight_layout()
+    return fig
+
+
+def _save(fig: plt.Figure, path: Path, pdf: bool = True) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=250, bbox_inches="tight", facecolor="white")
+    if pdf:
+        fig.savefig(path.with_suffix(".pdf"), bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+def main(argv: Optional[List[str]] = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--source", choices=("auto", "feral", "manual"), default="auto")
+    p.add_argument("--cohorts", nargs="+", default=["cohort7", "cohort9"])
+    p.add_argument("--min_events_per_class", type=int, default=5)
+    p.add_argument("--jobs", type=int, default=4)
+    p.add_argument("--out_dir", default="results/event_decoding/all_sessions")
+    p.add_argument("--cache_dir", default=".gui_cache/all_sessions_accuracy")
+    p.add_argument("--force", action="store_true")
+    args = p.parse_args(argv)
+
+    params = {"source": args.source, "behavior_type": "EC", "max_opponents": 2,
+              "time_window": [-1.0, 2.0], "time_bin_size": 0.5, "cv_folds": 5,
+              "min_events_per_class": args.min_events_per_class, "use_quality_cells": True,
+              "feral_min_support": "reciprocal"}
+    targets: List[Tuple[str, str, Optional[str]]] = []
+    if "cohort7" in args.cohorts:
+        targets += [(a, r, None) for a, r in cohort7_targets()]
+    if "cohort9" in args.cohorts:
+        targets += [(a, r, COHORT9_CONFIG) for a, r in COHORT9_TARGETS]
+
+    allowed, held = split_held_out(targets)
+    print(f"{len(targets)} animal-recordings; {len(held)} held out (skipped); "
+          f"{len(allowed)} to decode", flush=True)
+
+    cache_dir = REPO_ROOT / args.cache_dir
+    results = []
+    with ProcessPoolExecutor(max_workers=args.jobs) as pool:
+        futs = {pool.submit(run_one, a, r, c, params, str(cache_dir), args.force): (a, r)
+                for a, r, c in allowed}
+        for fut in as_completed(futs):
+            a, r = futs[fut]
+            res = fut.result()
+            row = summarize_group(res)
+            results.append(row)
+            if row["status"] == "success":
+                print(f"  {a} {r}: {row['n_cells']} cells, {row['opponents']}, "
+                      f"mean bal acc {row['mean_balanced_accuracy']:.3f} "
+                      f"[{row['event_source']}]", flush=True)
+            else:
+                print(f"  {a} {r}: not decoded - {row.get('error', '')[:110]}", flush=True)
+
+    out_dir = REPO_ROOT / args.out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for cohort in ("cohort7", "cohort9"):
+        rows = [r for r in results if r["cohort"] == cohort]
+        if not any(r["status"] == "success" for r in rows):
+            continue
+        held_c = [h for h in held if (cohort == "cohort9") == h[1].startswith("2026")]
+        for metric in METRICS:
+            _save(grid_figure(rows, metric, cohort, held_c),
+                  out_dir / f"{cohort}_ec_top2_{metric}_grid.png")
+    for r in results:
+        if r["status"] == "success" and r["n_cells"]:
+            _save(group_figure(r), out_dir / "per_group" /
+                  f"ec_top2_{r['animal']}_{r['recording']}.png", pdf=False)
+
+    table = pd.DataFrame([{k: v for k, v in r.items() if k not in METRICS} for r in results])
+    held_rows = pd.DataFrame([{"animal": a, "recording": rec, "status": "held_out",
+                               "error": why} for a, rec, why in held])
+    table = pd.concat([table, held_rows], ignore_index=True).sort_values(
+        ["cohort", "recording", "animal"], na_position="last")
+    table.to_csv(out_dir / "ec_top2_summary.csv", index=False)
+    print(f"Wrote {out_dir}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

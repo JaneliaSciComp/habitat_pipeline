@@ -3,8 +3,10 @@
 One row per (animal, recording, cluster): firing rate, presence ratio, CV of
 the inter-spike interval and Fano factor exactly as
 ``KilosortData.calculate_firing_pattern_metrics`` computes them (so the
-"quality cell" flag here is the one every analysis uses), plus two
-refractory-violation measures the pipeline does not have:
+"quality cell" flag here is the one every analysis uses), plus
+``fano_factor_short`` (the same Fano factor in ``FANO_BIN_S`` = 0.5 s bins, the
+decoding bin; the figure shows this one) and two refractory-violation measures
+the pipeline does not have:
 
   ``rpv_frac``   fraction of a cluster's inter-spike intervals shorter than
                  ``REFRACTORY_S`` (2 ms)
@@ -35,6 +37,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 REFRACTORY_S = 0.002          # refractory period
+FANO_BIN_S = 0.5              # the decoding bin; ``fano_factor`` stays at the pipeline's 1 s
 MIN_ISI_S = 0.0               # Kilosort 4 already drops duplicate spikes
 OUT = REPO / "results" / "paper" / "data" / "quality_metrics_cohort7.pkl"
 
@@ -72,6 +75,7 @@ def one_recording(animal: str, rec: str) -> pd.DataFrame:
     res = ks.filter_cells_by_firing_patterns()
     passed = set(res["passed_clusters"])
     dur = ks.duration_seconds
+    fano_short = ks.calculate_fano_factor(bin_size_sec=FANO_BIN_S)
     rows = []
     for i, cid in enumerate(ks.ks_ids):
         m = res["metrics"][cid]
@@ -81,6 +85,7 @@ def one_recording(animal: str, rec: str) -> pd.DataFrame:
             "n_spikes": len(ks.spike_times_by_cell[i]), "duration_s": dur,
             "firing_rate": m["firing_rate"], "presence_ratio": m["presence_ratio"],
             "cv_isi": m["cv_isi"], "fano_factor": m["fano_factor"],
+            "fano_factor_short": fano_short[cid],
             "rpv_frac": frac, "rpv_ratio": ratio, "rpv_n": viol,
             "quality": cid in passed,
             "depth": float(ks.DV[i]) if ks.DV is not None and len(ks.DV) > i else np.nan,
@@ -106,7 +111,7 @@ def main() -> int:
         print(f"[{k + 1}/{len(todo)}] {animal} {rec}: {len(df)} clusters, "
               f"{int(df.quality.sum())} quality, {time.time() - t0:.0f} s", flush=True)
     out = {"table": pd.concat(frames, ignore_index=True), "failed": failed,
-           "refractory_s": REFRACTORY_S, "min_isi_s": MIN_ISI_S}
+           "refractory_s": REFRACTORY_S, "min_isi_s": MIN_ISI_S, "fano_bin_s": FANO_BIN_S}
     OUT.parent.mkdir(parents=True, exist_ok=True)
     with open(OUT, "wb") as fh:
         pickle.dump(out, fh)

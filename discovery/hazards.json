@@ -150,7 +150,8 @@
           "analysis._common._stats_utils",
           "analysis.event_decoding._lda_decoding",
           "ephys.social_spatial_fields",
-          "analysis.conflict_territory.decode_conflict_territory"
+          "analysis.conflict_territory.decode_conflict_territory",
+          "ephys.identity_controls"
         ]
       },
       "symptom": "A p-value of exactly 0.0 appears in a result, and survives BH as q = 0.",
@@ -252,7 +253,8 @@
           "ephys.decode_location",
           "ephys.decode_partner_distance",
           "ephys.inter_brain_dynamics",
-          "analysis.conflict_territory.decode_conflict_territory"
+          "analysis.conflict_territory.decode_conflict_territory",
+          "ephys.identity_controls"
         ]
       },
       "symptom": "Both the real decode and its null look implausibly tight, and a real effect hides between two artificially small numbers.",
@@ -1832,6 +1834,65 @@
       "references": [
         "analysis/conflict_territory/decode_conflict_territory.py - module 'Statistical notes'",
         "tests/test_decode_conflict_territory.py::TestMapGeometryConfound"
+      ]
+    },
+    {
+      "id": "HZ-STAT-018",
+      "slug": "block-restricted-null-has-no-freedom",
+      "title": "Block-restricted label shuffle cannot reject when its blocks each hold one class",
+      "severity": "high",
+      "kind": "statistical",
+      "status": "active",
+      "added": "2026-11-30",
+      "applies_to": {
+        "stages": [
+          "propose",
+          "run",
+          "interpret"
+        ],
+        "modules": [
+          "ephys.identity_controls"
+        ],
+        "analyses": [
+          "ephys.identity_controls"
+        ]
+      },
+      "symptom": "A time-aware control returns p = 1, or a p pinned well above alpha, and is read as 'the identity effect does not survive the control'.",
+      "mechanism": "block_label_permutations moves labels only between events of the same block_s window. A block holding a single partner cannot be permuted, so when the partners are separated in time - the confound the control exists for - most or all relabellings equal the observed labelling and reproduce the observed score exactly. p is then floored at (1 + n_identical) / (n_perm + 1), whatever the effect size.",
+      "consequence": "The non-rejection is a statement about the block structure, not about the data. Same failure class as HZ-STAT-001 (a null result predetermined by the design), reached through the permutation scheme instead of the shuffle budget.",
+      "detector": {
+        "type": "test",
+        "test": [
+          "tests/test_identity_controls.py::TestBlockShuffleWithoutFreedom::test_degenerate_blocks_are_flagged_unresolvable",
+          "tests/test_identity_controls.py::TestBlockShuffleWithoutFreedom::test_a_shuffle_with_freedom_does_not_raise_the_flag"
+        ],
+        "pass_if": {
+          "field": "returncode",
+          "op": "==",
+          "value": 0
+        },
+        "on_fail": "label_permutation_test no longer reports p_floor / resolvable (or no longer warns) when the relabellings cannot differ from the observed labelling; do not read a non-rejection from ephys.identity_controls until this is restored."
+      },
+      "remedies": [
+        "before running: block_permutation_capacity(labels, event_times, block_s) - n_mixed_blocks, n_events_in_mixed_blocks and log10_n_distinct say how much the shuffle can move",
+        "after running: significance_population['resolvable'] must be True and p_floor below alpha before a non-rejection means anything; run_identity_controls also stores the capacity under behavioral_summary['block_capacity']",
+        "if the partners do not overlap in time at this block_s the question is not answerable by a label shuffle on this recording: use circular_shift_test (weaker against drift) or a recording where both partners are met within the same blocks, rather than widening block_s until it rejects"
+      ],
+      "known_gaps": [
+        "p_floor counts only relabellings identical to the observed one. A shuffle with a handful of distinct relabellings can pass the flag and still have very coarse p-value resolution; read log10_n_distinct too.",
+        "The opposite error is not covered by this entry: the block shuffle is approximate, not exact, under drift within a block. On 200 synthetic drift-only sessions it rejected 9.0% at alpha 0.05 with 900 s blocks (exact 95% CI 5.4-13.9%), 6.5% with 450 s blocks, 3.0% with a (-2, -1) s per-event baseline. See the module's 'Statistical notes'."
+      ],
+      "evidence": {
+        "occurred": false,
+        "date": "2026-11-30",
+        "where": [
+          "Not yet on a real result - found while implementing analysis/identity_controls/identity_controls.py, before its first real run: a synthetic session with a strong planted identity signal but partner A only in the first half-hour and partner B only in the second gives 99/99 relabellings identical to the observed labelling and p = 1.0"
+        ]
+      },
+      "references": [
+        "analysis/identity_controls/identity_controls.py - module 'Statistical notes'; block_permutation_capacity; label_permutation_test",
+        "tests/test_identity_controls.py::TestBlockShuffleWithoutFreedom",
+        "HZ-STAT-001"
       ]
     }
   ]

@@ -147,6 +147,7 @@ _ANALYSIS_ENTRY_POINTS = {
         'analysis.social_spatial_fields.social_spatial_fields:compute_social_place_fields',
     'ephys.decode_partner_distance':
         'analysis.partner_distance.decode_partner_distance:decode_partner_distance',
+    'ephys.identity_controls': 'analysis.identity_controls.run_identity_controls:run_identity_controls',
 }
 
 #: Params that describe *where* a run wrote things rather than *what* it

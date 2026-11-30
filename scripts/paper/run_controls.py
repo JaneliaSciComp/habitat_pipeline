@@ -1,0 +1,601 @@
+"""Run the control analyses behind panels e-i of the paper figure (version 2).
+
+Orchestration only: every statistic comes from ``analysis/identity_controls``.
+Each stage declares its test family in the lab notebook before it runs, logs
+one iteration per test, and caches its result under
+``results/paper/data/controls/``. A stage whose cache exists is skipped
+unless ``--refresh`` is given.
+
+  ladder   e  per-cell identity decoding under stricter folds and nulls
+  time     f  population decoding around encounter onset
+  days     g  FERAL reciprocal-EC identity score per animal-recording (exploratory days only;
+              the held-out days are refused by ``assert_not_held_out``)
+  sources  h  hand-scored vs FERAL vs tracking-proximity events on the merge day
+  power    h  subsampling curve for rat631's hand-scored encounters
+  depth    i  depth on the probe of the identity cells
+
+    python scripts/paper/run_controls.py ladder time
+    python scripts/paper/run_controls.py days --jobs 8
+"""
+
+from __future__ import annotations
+
+import argparse
+import pickle
+import sys
+import time
+import traceback
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+CTRL = REPO / "results" / "paper" / "data" / "controls"
+FERAL = REPO / "results" / "feral_import" / "feral_dyadic_events.csv"
+MODULE = "ephys.identity_controls"
+DECLARED_BY = "Misha Proskurin (plan approved 2026-11-30; entered by Claude)"
+
+N_PERM = 1000
+SEED = 0
+BLOCK_S = 900.0
+WINDOW = (-1.0, 2.0)
+BIN = 0.5
+BASELINE = (-2.0, -1.0)
+N_SPLITS = 5
+MIN_EVENTS_FERAL = 20          # per partner, fixed before any FERAL run of this module
+T_CENTERS = np.round(np.arange(-3.0, 4.0001, 0.25), 2)
+WIN_S = 0.5
+HELD_OUT_DAYS = ("20251212", "20251215", "20251219", "20251222")   # reserved 2026-11-30
+
+# (animal, session, config) - the three rats with identity cells in the published run
+LADDER = [("rat631", "20251216", None), ("rat630", "20251216", None),
+          ("rat4679", "20260929", "config/cohort9_paths.json")]
+RUNGS = ["published", "block_null", "time_folds", "baseline", "circular_shift", "matched"]
+HAS_TRACKING = {"rat631", "rat630"}
+
+
+# --------------------------------------------------------------------------
+def _save(name: str, obj) -> Path:
+    CTRL.mkdir(parents=True, exist_ok=True)
+    f = CTRL / f"{name}.pkl"
+    with open(f, "wb") as fh:
+        pickle.dump(obj, fh)
+    return f
+
+
+def _load(name: str):
+    f = CTRL / f"{name}.pkl"
+    if not f.exists():
+        return None
+    with open(f, "rb") as fh:
+        return pickle.load(fh)
+
+
+def _aid(animal: str) -> str:
+    return animal.replace("rat", "")
+
+
+def _slim(test: dict) -> dict:
+    """A permutation-test result without the (n_perm, n_cells) null matrix."""
+    return {k: v for k, v in test.items() if k != "null_per_cell"}
+
+
+def _notebook():
+    from database.lab_notebook import LabNotebook
+    return LabNotebook()
+
+
+def _declare(name: str, keys: list[str], notes: str | None = None) -> int:
+    """Declare a family once; return its id. Re-running finds the same family."""
+    nb = _notebook()
+    fam = nb.get_or_create_test_family(name, notes=notes)
+    if nb.family_denominator(fam.id)["n_declared"] == 0:
+        nb.declare_family_tests(fam.id, keys, declared_by=DECLARED_BY)
+        print(f"declared family {fam.id} '{name}': {len(keys)} tests", flush=True)
+    return fam.id
+
+
+def _log(family_id: int, key: str, animal: str, session: str, params: dict, summary: dict,
+         p_value, fingerprint=(None, None), module: str = MODULE) -> int:
+    nb = _notebook()
+    it = nb.log_iteration(module, params, summary, animal_id=animal, session_id=session,
+                          test_family_id=family_id, seed=SEED,
+                          dataset_fingerprint=fingerprint[0], fingerprint_method=fingerprint[1])
+    nb.record_family_test(family_id, key, iteration_id=it.id,
+                          p_value=None if p_value is None else float(p_value))
+    return it.id
+
+
+def _fingerprint(dsm):
+    try:
+        from database.dataset_fingerprint import fingerprint_session
+        return fingerprint_session(dsm)
+    except Exception as exc:                       # noqa: BLE001 - provenance is best-effort
+        print(f"  fingerprint failed: {exc!r}", flush=True)
+        return (None, None)
+
+
+def _summary(test: dict, extra: dict | None = None) -> dict:
+    out = {k: test.get(k) for k in ("observed_score", "null_mean", "null_sd", "effect", "z",
+                                    "p_population", "n_cells_above_null95", "p_n_cells_above",
+                                    "n_perm", "n_events", "n_cells", "class_counts")}
+    out["null_ci"] = [float(x) for x in np.asarray(test.get("null_ci", [np.nan, np.nan]))]
+    out["p_value"] = test.get("p_population")
+    out["status"] = "success"
+    out.update(extra or {})
+    return out
+
+
+def _shuffled_folds(labels: np.ndarray) -> np.ndarray:
+    """The published scheme's folds: StratifiedKFold(5, shuffle=True, random_state=42).
+
+    Built here, outside ``analysis/``, on purpose: the control module offers
+    only time-contiguous folds (HZ-STAT-005), and this rung exists to
+    reproduce the published scheme so the stricter rungs have a reference.
+    """
+    from sklearn.model_selection import StratifiedKFold
+    folds = np.zeros(len(labels), int)
+    n = min(N_SPLITS, int(np.unique(labels, return_counts=True)[1].min()))
+    for k, (_, test) in enumerate(StratifiedKFold(n, shuffle=True, random_state=42)
+                                  .split(np.zeros(len(labels)), labels)):
+        folds[test] = k
+    return folds
+
+
+# --------------------------------------------------------------------------
+# e  control ladder
+# --------------------------------------------------------------------------
+def ladder_one(animal: str, session: str, config) -> dict:
+    from analysis.identity_controls import identity_controls as ic
+    from analysis.identity_controls.run_identity_controls import (load_focal_covariates,
+                                                                   load_identity_session)
+    s = load_identity_session(_aid(animal), session, config_path=config, behavior_type="EC",
+                              max_opponents=2, time_window=WINDOW, baseline_window=BASELINE,
+                              multi_animal=animal in HAS_TRACKING)
+    if s["status"] != "success":
+        raise RuntimeError(f"{animal} {session}: {s.get('error')}")
+    t, labels, spikes = np.asarray(s["event_times"]), np.asarray(s["labels"]), s["spike_times_list"]
+    order = np.argsort(t)
+    half = len(t) // 2
+    names = sorted(set(labels))
+    out = {"animal": animal, "session": session, "n_events": len(t), "n_cells": len(spikes),
+           "class_counts": s["class_counts"], "cluster_ids": list(s["cluster_ids"]),
+           "events_file": str(s.get("events_file")), "n_event_rows": s.get("n_event_rows"),
+           "event_times": t, "labels": labels, "ephys_time_range": s["ephys_time_range"],
+           # the time confound itself: partner mix in the first and second half of the encounters
+           "first_half": {n: int((labels[order[:half]] == n).sum()) for n in names},
+           "second_half": {n: int((labels[order[half:]] == n).sum()) for n in names},
+           "rungs": {}, "fingerprint": _fingerprint(s["dsm"])}
+    X = ic.event_features(spikes, t, WINDOW, BIN)
+    Xb = ic.event_features(spikes, t, WINDOW, BIN, baseline_window=BASELINE)
+    f_shuf, f_time = _shuffled_folds(labels), ic.time_block_folds(t, N_SPLITS)
+    p_free = ic.free_label_permutations(labels, N_PERM, seed=SEED)
+    p_block = ic.block_label_permutations(labels, t, BLOCK_S, N_PERM, seed=SEED)
+    out["folds_time"] = f_time
+    t0 = time.time()
+    out["rungs"]["published"] = ic.label_permutation_test(X, labels, f_shuf, p_free)
+    out["rungs"]["block_null"] = ic.label_permutation_test(X, labels, f_shuf, p_block)
+    out["rungs"]["time_folds"] = ic.label_permutation_test(X, labels, f_time, p_block)
+    out["rungs"]["baseline"] = ic.label_permutation_test(Xb, labels, f_time, p_block)
+    # shift inside the span where encounters were scored, not the whole recording
+    lo, hi = s["ephys_time_range"]
+    span = (max(lo, float(t.min()) + BASELINE[0] - 1.0), min(hi, float(t.max()) + WINDOW[1] + 1.0))
+    out["shift_range"] = span
+    out["block_capacity"] = ic.block_permutation_capacity(labels, t, BLOCK_S)
+    out["rungs"]["circular_shift"] = ic.circular_shift_test(
+        spikes, t, labels, f_time, span, n_perm=N_PERM, seed=SEED,
+        time_window=WINDOW, time_bin_size=BIN)
+    print(f"  {animal}: five label/shift rungs in {time.time() - t0:.0f} s", flush=True)
+    if animal in HAS_TRACKING:
+        cov = load_focal_covariates(s["dsm"], s["sync"], animal, t)
+        C = cov[["x", "y", "speed"]].to_numpy(float)
+        m = ic.match_events(C, labels, caliper=1.0)
+        idx = np.asarray(m["index"], int)
+        out["covariates"] = cov
+        out["match"] = m
+        if len(idx) >= 20:
+            Xm = ic.event_features(spikes, t[idx], WINDOW, BIN)
+            fm = ic.time_block_folds(t[idx], N_SPLITS)
+            pm = ic.block_label_permutations(labels[idx], t[idx], BLOCK_S, N_PERM, seed=SEED)
+            out["rungs"]["matched"] = ic.label_permutation_test(Xm, labels[idx], fm, pm)
+        # how well do position and speed alone tell the partners apart?
+        ok = np.isfinite(C).all(1)
+        Z = (C[ok] - C[ok].mean(0)) / np.where(C[ok].std(0) > 0, C[ok].std(0), 1.0)
+        out["covariate_only"] = _slim(ic.label_permutation_test(
+            Z[:, None, :], labels[ok], ic.time_block_folds(t[ok], N_SPLITS),
+            ic.block_label_permutations(labels[ok], t[ok], BLOCK_S, N_PERM, seed=SEED)))
+        out["n_tracked_events"] = int(ok.sum())
+    return out
+
+
+def stage_ladder(refresh: bool) -> None:
+    keys = [f"{a}|{s}|{r}" for a, s, _ in LADDER for r in RUNGS
+            if r != "matched" or a in HAS_TRACKING]
+    fam = _declare("paper fig v2, panel e: partner-identity control ladder (EC, top-2 partners)",
+                   keys, notes="Robustness of the published per-cell identity decoding. Statistic: "
+                               "mean over quality cells of pooled out-of-fold balanced accuracy; "
+                               f"{N_PERM} permutations per test.")
+    for animal, session, config in LADDER:
+        name = f"ladder_{animal}_{session}"
+        if _load(name) is not None and not refresh:
+            print(f"{name}: cached", flush=True)
+            continue
+        print(f"{name}: running", flush=True)
+        res = ladder_one(animal, session, config)
+        for rung, test in res["rungs"].items():
+            params = {"animal_id": _aid(animal), "session_id": session, "rung": rung,
+                      "behavior_type": "EC", "max_opponents": 2, "time_window": list(WINDOW),
+                      "time_bin_size": BIN, "n_splits": N_SPLITS, "block_s": BLOCK_S,
+                      "n_shuffles": N_PERM, "baseline_window": list(BASELINE)}
+            extra = {"rung": rung, "first_half": res["first_half"],
+                     "second_half": res["second_half"], "n_event_rows": res["n_event_rows"]}
+            if rung == "matched":
+                extra["n_pairs"] = res["match"]["n_pairs"]
+            _log(fam, f"{animal}|{session}|{rung}", _aid(animal), session, params,
+                 _summary(test, extra), test["p_population"], res["fingerprint"])
+        if animal in HAS_TRACKING and "matched" not in res["rungs"]:
+            _notebook().abandon_family_test(
+                fam, f"{animal}|{session}|matched", outcome_dependent=False,
+                reason="fewer than 10 position/speed-matched pairs inside the caliper "
+                       "(criterion fixed before the run)")
+        _save(name, res)
+        for rung, test in res["rungs"].items():
+            print(f"  {rung:15s} score {test['observed_score']:.4f}  null {test['null_mean']:.4f}"
+                  f"  p {test['p_population']:.4f}", flush=True)
+
+
+# --------------------------------------------------------------------------
+# f  time course
+# --------------------------------------------------------------------------
+def stage_time(refresh: bool) -> None:
+    from analysis.identity_controls import identity_controls as ic
+    from analysis.identity_controls.run_identity_controls import load_identity_session
+    fam = _declare("paper fig v2, panel f: time-resolved population identity decoding",
+                   [f"{a}|{s}|time_resolved" for a, s, _ in LADDER],
+                   notes="One test per rat: smallest max-statistic-corrected p over windows "
+                         f"(centres {T_CENTERS[0]}..{T_CENTERS[-1]} s, width {WIN_S} s), "
+                         "time-contiguous folds, 15-min block label shuffle.")
+    pad = (float(T_CENTERS[0] - WIN_S / 2), float(T_CENTERS[-1] + WIN_S / 2))
+    for animal, session, config in LADDER:
+        name = f"time_{animal}_{session}"
+        if _load(name) is not None and not refresh:
+            print(f"{name}: cached", flush=True)
+            continue
+        s = load_identity_session(_aid(animal), session, config_path=config, behavior_type="EC",
+                                  max_opponents=2, time_window=pad)
+        if s["status"] != "success":
+            raise RuntimeError(f"{animal} {session}: {s.get('error')}")
+        t, labels = np.asarray(s["event_times"]), np.asarray(s["labels"])
+        t0 = time.time()
+        res = ic.time_resolved_population_test(
+            s["spike_times_list"], t, labels, ic.time_block_folds(t, N_SPLITS),
+            ic.block_label_permutations(labels, t, BLOCK_S, N_PERM, seed=SEED),
+            T_CENTERS, win_s=WIN_S, n_components=10)
+        res.update(animal=animal, session=session, n_events=len(t), class_counts=s["class_counts"],
+                   n_cells=len(s["spike_times_list"]))
+        p = float(np.min(res["p_max"]))
+        best = int(np.argmax(res["observed"]))
+        _log(fam, f"{animal}|{session}|time_resolved", _aid(animal), session,
+             {"animal_id": _aid(animal), "session_id": session, "behavior_type": "EC",
+              "max_opponents": 2, "t_centers": [float(x) for x in T_CENTERS], "win_s": WIN_S,
+              "n_components": 10, "n_splits": N_SPLITS, "block_s": BLOCK_S, "n_shuffles": N_PERM},
+             {"status": "success", "p_value": p, "min_p_max": p,
+              "peak_balanced_accuracy": float(res["observed"][best]),
+              "peak_time_s": float(T_CENTERS[best]), "n_events": len(t),
+              "n_windows_p_max_lt_05": int(np.sum(np.asarray(res["p_max"]) < 0.05))},
+             p, _fingerprint(s["dsm"]))
+        _save(name, res)
+        print(f"{name}: peak {res['observed'][best]:.3f} at {T_CENTERS[best]} s, "
+              f"min corrected p {p:.4f} ({time.time() - t0:.0f} s)", flush=True)
+
+
+# --------------------------------------------------------------------------
+# g  across days (FERAL reciprocal EC), exploratory days only
+# --------------------------------------------------------------------------
+def day_candidates() -> list[tuple[str, str]]:
+    """Loadable cohort-7 animal-recordings with quality cells, held-out days removed."""
+    with open(REPO / ".gui_cache" / "session_browser" / "index_cohort7.pkl", "rb") as fh:
+        idx = pickle.load(fh)
+    out = []
+    for rec, det in idx["details"].items():
+        if str(det["date"]) in HELD_OUT_DAYS:
+            continue
+        for a in det.get("animals") or []:
+            if a.get("loadable") and (a.get("n_quality_cells") or 0) > 0:
+                out.append((a["animal"], rec))
+    return sorted(out, key=lambda x: (x[1], x[0]))
+
+
+def _day_worker(animal: str, rec: str) -> dict:
+    try:
+        from analysis.identity_controls.run_identity_controls import run_identity_controls
+        r = run_identity_controls(_aid(animal), rec, events_file=str(FERAL), behavior_type="EC",
+                                  max_opponents=2, min_events_per_class=MIN_EVENTS_FERAL,
+                                  time_window=WINDOW, time_bin_size=BIN, n_splits=N_SPLITS,
+                                  block_s=BLOCK_S, n_shuffles=N_PERM, seed=SEED)
+        fp = (None, None)
+        if r.get("status") == "success":
+            from ingestion.data_paths import DataStorageManager
+            fp = _fingerprint(DataStorageManager(_aid(animal), rec))
+            sig = r.get("significance_population") or {}
+            r["significance_population"] = _slim(sig)
+        r.pop("dsm", None), r.pop("sync", None)
+        return {"animal": animal, "recording": rec, "result": r, "fingerprint": fp}
+    except Exception as exc:                       # noqa: BLE001 - one recording must not stop the rest
+        return {"animal": animal, "recording": rec,
+                "result": {"status": "failed", "error": repr(exc),
+                           "traceback": traceback.format_exc()}, "fingerprint": (None, None)}
+
+
+def stage_days(refresh: bool, jobs: int) -> None:
+    cands = day_candidates()
+    keys = [f"{a}|{r}|feral_reciprocal_EC" for a, r in cands]
+    fam = _declare("paper fig v2, panel g: FERAL reciprocal-EC partner identity per "
+                   "animal-recording, exploratory days", keys,
+                   notes=f"Every loadable cohort-7 animal-recording outside the held-out days "
+                         f"{', '.join(HELD_OUT_DAYS)}. Top-2 partners, >= {MIN_EVENTS_FERAL} "
+                         "events each inside the quality-cell window (a-priori inclusion rule); "
+                         "time-contiguous folds, 15-min block shuffle.")
+    done = _load("days_exploratory") or {}
+    if refresh:
+        done = {}
+    todo = [(a, r) for a, r in cands if f"{a}|{r}" not in done]
+    print(f"days: {len(cands)} candidates, {len(todo)} to run, {jobs} workers", flush=True)
+    with ProcessPoolExecutor(max_workers=jobs) as pool:
+        futs = [pool.submit(_day_worker, a, r) for a, r in todo]
+        for fut in as_completed(futs):
+            w = fut.result()
+            animal, rec, r = w["animal"], w["recording"], w["result"]
+            key = f"{animal}|{rec}|feral_reciprocal_EC"
+            if r.get("status") == "success":
+                sig = r["significance_population"]
+                bs = r.get("behavioral_summary", {})
+                _log(fam, key, _aid(animal), rec, {k: v for k, v in r["parameters"].items()
+                                                   if k not in ("class_label", "analysis_title")},
+                     _summary(sig, {"class_counts": bs.get("class_counts"),
+                                    "n_event_rows": bs.get("n_event_rows"),
+                                    "events_file": bs.get("events_file")}),
+                     sig["p_population"], w["fingerprint"])
+                print(f"  {animal} {rec}: score {sig['observed_score']:.4f} null "
+                      f"{sig['null_mean']:.4f} p {sig['p_population']:.4f} "
+                      f"n {bs.get('class_counts')}", flush=True)
+            else:
+                _notebook().abandon_family_test(
+                    fam, key, outcome_dependent=False,
+                    reason=f"did not meet the a-priori inclusion rule or failed to load: "
+                           f"{str(r.get('error'))[:300]}")
+                print(f"  {animal} {rec}: not run - {str(r.get('error'))[:160]}", flush=True)
+            done[f"{animal}|{rec}"] = r
+            _save("days_exploratory", done)
+
+
+# --------------------------------------------------------------------------
+# h  label source on the merge day, and power
+# --------------------------------------------------------------------------
+ALL_RATS = ["rat613", "rat615", "rat616", "rat617", "rat620", "rat621",
+            "rat629", "rat630", "rat631", "rat633", "rat634", "rat635"]
+
+
+def _all_tracks(dsm, sync, t_lo: float, t_hi: float) -> dict:
+    """Every rat's APT position on this recording's ephys clock, pixels."""
+    from video.tracking_import import (is_apt_format, load_tracking_data,
+                                       resolve_tracking_on_ephys_clock)
+    frames = {r: [] for r in ALL_RATS}
+    for path in dsm.get_tracking_files():
+        try:
+            tracking = load_tracking_data(path)
+        except Exception as exc:                   # noqa: BLE001
+            print(f"  skip {path}: {exc!r}", flush=True)
+            continue
+        if not is_apt_format(tracking.tracking_format) or tracking.timestamps is None:
+            continue
+        res = resolve_tracking_on_ephys_clock(tracking, sync, ALL_RATS, t_start_ephys=t_lo,
+                                              t_end_ephys=t_hi)
+        for r, df in res.items():
+            if len(df):
+                frames[r].append(df[["t", "x", "y"]])
+    out = {}
+    for r, fs in frames.items():
+        if fs:
+            df = pd.concat(fs).sort_values("t").drop_duplicates("t")
+            out[r] = {k: df[k].to_numpy(float) for k in ("t", "x", "y")}
+    return out
+
+
+def _distance(foc: dict, other: dict, grid: np.ndarray, max_gap: float = 0.5) -> np.ndarray:
+    def on(tr):
+        x, y = np.interp(grid, tr["t"], tr["x"]), np.interp(grid, tr["t"], tr["y"])
+        i = np.clip(np.searchsorted(tr["t"], grid), 1, len(tr["t"]) - 1)
+        gap = np.minimum(np.abs(grid - tr["t"][i - 1]), np.abs(tr["t"][i] - grid))
+        x[gap > max_gap] = np.nan
+        y[gap > max_gap] = np.nan
+        return x, y
+    fx, fy = on(foc)
+    ox, oy = on(other)
+    return np.hypot(fx - ox, fy - oy)
+
+
+def sources_one(animal: str, session: str) -> dict:
+    """Proximity-defined encounters for one rat on the merge-day morning recording."""
+    from analysis.identity_controls import identity_controls as ic
+    from analysis.identity_controls.run_identity_controls import load_identity_session
+    s = load_identity_session(_aid(animal), session, behavior_type="EC", max_opponents=None,
+                              min_events_per_class=1, time_window=WINDOW, multi_animal=True)
+    if s["status"] != "success":
+        raise RuntimeError(s.get("error"))
+    lo, hi = s["ephys_time_range"]
+    tracks = _all_tracks(s["dsm"], s["sync"], lo, hi)
+    grid = np.arange(lo, hi, 0.1)
+    dist = {r: _distance(tracks[animal], tr, grid) for r, tr in tracks.items() if r != animal}
+    # calibrate on the hand-scored encounters, without touching spikes: the enter distance
+    # is the 75th percentile of the tracked distance to the scored partner at scored onset
+    t_man, l_man = np.asarray(s["event_times"]), np.asarray(s["labels"])
+    d_on = np.array([dist[p][np.searchsorted(grid, t0).clip(0, len(grid) - 1)] if p in dist
+                     else np.nan for t0, p in zip(t_man, l_man)])
+    enter = float(np.nanpercentile(d_on, 75))
+    exit_ = 1.5 * enter
+    ev_t, ev_l = [], []
+    for r, d in dist.items():
+        enc = ic.proximity_encounters(grid, d, enter, exit_, min_apart_s=5.0)
+        ev_t.extend(enc["onset"])
+        ev_l.extend([r] * len(enc["onset"]))
+    ev_t, ev_l = np.asarray(ev_t, float), np.asarray(ev_l)
+    keep = (ev_t + WINDOW[0] >= lo) & (ev_t + WINDOW[1] <= hi)
+    ev_t, ev_l = ev_t[keep], ev_l[keep]
+    names, counts = np.unique(ev_l, return_counts=True)
+    top = names[np.argsort(-counts)][:2]
+    sel = np.isin(ev_l, top)
+    t, labels = ev_t[sel], ev_l[sel]
+    order = np.argsort(t)
+    t, labels = t[order], labels[order]
+    out = {"animal": animal, "session": session, "enter_px": enter, "exit_px": exit_,
+           "distance_at_scored_onset": d_on, "n_scored": len(t_man),
+           "all_counts": dict(zip(names.tolist(), counts.tolist())),
+           "class_counts": {n: int((labels == n).sum()) for n in top}, "n_events": len(t),
+           "tracked_rats": sorted(tracks), "fingerprint": _fingerprint(s["dsm"])}
+    # how many scored encounters does a proximity onset with the same partner fall near?
+    hit = [np.any((ev_l == p) & (np.abs(ev_t - t0) <= 2.0)) for t0, p in zip(t_man, l_man)]
+    out["scored_recovered_within_2s"] = float(np.mean(hit))
+    if len(top) == 2 and min(out["class_counts"].values()) >= MIN_EVENTS_FERAL:
+        X = ic.event_features(s["spike_times_list"], t, WINDOW, BIN)
+        out["test"] = _slim(ic.label_permutation_test(
+            X, labels, ic.time_block_folds(t, N_SPLITS),
+            ic.block_label_permutations(labels, t, BLOCK_S, N_PERM, seed=SEED)))
+    return out
+
+
+def stage_sources(refresh: bool) -> None:
+    targets = [("rat631", "20251216"), ("rat630", "20251216")]
+    fam = _declare("paper fig v2, panel h: tracking-proximity encounters, merge-day morning",
+                   [f"{a}|{s}|proximity" for a, s in targets],
+                   notes="Encounter = tracked distance to a partner falls below the 75th "
+                         "percentile of the distance at hand-scored onsets, after >= 5 s apart "
+                         "(beyond 1.5x that distance). Top-2 partners; same folds and null as "
+                         "panel g. The FERAL points of this panel are tests of the panel-g family.")
+    for animal, session in targets:
+        name = f"sources_{animal}_{session}"
+        if _load(name) is not None and not refresh:
+            print(f"{name}: cached", flush=True)
+            continue
+        res = sources_one(animal, session)
+        key = f"{animal}|{session}|proximity"
+        if "test" in res:
+            _log(fam, key, _aid(animal), session,
+                 {"animal_id": _aid(animal), "session_id": session, "event_source": "proximity",
+                  "enter_px": res["enter_px"], "exit_px": res["exit_px"], "min_apart_s": 5.0,
+                  "max_opponents": 2, "time_window": list(WINDOW), "time_bin_size": BIN,
+                  "n_splits": N_SPLITS, "block_s": BLOCK_S, "n_shuffles": N_PERM},
+                 _summary(res["test"], {"class_counts": res["class_counts"],
+                                        "scored_recovered_within_2s":
+                                            res["scored_recovered_within_2s"]}),
+                 res["test"]["p_population"], res["fingerprint"])
+        else:
+            _notebook().abandon_family_test(
+                fam, key, outcome_dependent=False,
+                reason=f"fewer than {MIN_EVENTS_FERAL} proximity encounters for two partners")
+        _save(name, res)
+        print(f"{name}: enter {res['enter_px']:.0f} px, counts {res['class_counts']}, "
+              f"recovers {100 * res['scored_recovered_within_2s']:.0f}% of scored, "
+              f"p {res.get('test', {}).get('p_population')}", flush=True)
+
+
+def stage_power(refresh: bool) -> None:
+    """Subsampling curve on rat631's hand-scored encounters. Descriptive: no family."""
+    from analysis.identity_controls import identity_controls as ic
+    if _load("power_rat631_20251216") is not None and not refresh:
+        print("power: cached", flush=True)
+        return
+    lad = _load("ladder_rat631_20251216")
+    if lad is None:
+        raise RuntimeError("run the ladder stage first")
+    from analysis.identity_controls.run_identity_controls import load_identity_session
+    s = load_identity_session("631", "20251216", behavior_type="EC", max_opponents=2,
+                              time_window=WINDOW, baseline_window=BASELINE)
+    t, labels = np.asarray(s["event_times"]), np.asarray(s["labels"])
+    X = ic.event_features(s["spike_times_list"], t, WINDOW, BIN)
+    t0 = time.time()
+    res = ic.subsample_power(X, labels, t, n_per_class_grid=[10, 15, 20, 30, 40, 50],
+                             n_repeats=100, n_perm=200, block_s=BLOCK_S, n_splits=N_SPLITS,
+                             seed=SEED)
+    res.update(animal="rat631", session="20251216", class_counts=s["class_counts"])
+    _save("power_rat631_20251216", res)
+    print(f"power: {dict(zip(res['n_per_class_grid'], np.round(res['power'], 2)))} "
+          f"({time.time() - t0:.0f} s)", flush=True)
+
+
+# --------------------------------------------------------------------------
+# i  depth
+# --------------------------------------------------------------------------
+def stage_depth(refresh: bool) -> None:
+    from scipy.stats import mannwhitneyu
+    if _load("depth") is not None and not refresh:
+        print("depth: cached", flush=True)
+        return
+    from ingestion.data_paths import DataStorageManager
+    from ingestion.kilosort_data_import import load_kilosort_data
+    fam = _declare("paper fig v2, panel i: depth on the probe of identity cells",
+                   [f"{a}|{s}|depth_mannwhitney" for a, s, _ in LADDER],
+                   notes="Two-sided Mann-Whitney test of distance from the probe tip, published "
+                         "FDR-significant identity cells vs the other quality cells of that rat.")
+    fdr = pd.read_csv(REPO / "results" / "event_decoding" / "refined_fdr_opponent.csv")
+    fdr["session_id"] = fdr.session_id.astype(str)
+    out = {}
+    for animal, session, config in LADDER:
+        _notebook().assert_not_held_out(session, _aid(animal))
+        dsm = DataStorageManager(_aid(animal), session, config_path=config)
+        ks = load_kilosort_data(dsm.get_kilosort_path())
+        ids = list(ks.ks_ids)
+        d = fdr[(fdr.animal_id == animal) & (fdr.session_id == session)].copy()
+        d["depth"] = [float(ks.DV[ids.index(c)]) for c in d.cluster_id]
+        sig = d.significant.to_numpy(bool)
+        u = mannwhitneyu(d.depth[sig], d.depth[~sig], alternative="two-sided")
+        out[animal] = {"table": d[["cluster_id", "significant", "q_value", "depth"]],
+                       "p": float(u.pvalue), "n_sig": int(sig.sum()), "n": int(len(d)),
+                       "median_sig": float(d.depth[sig].median()),
+                       "median_other": float(d.depth[~sig].median())}
+        _log(fam, f"{animal}|{session}|depth_mannwhitney", _aid(animal), session,
+             {"animal_id": _aid(animal), "session_id": session, "test": "mannwhitney_two_sided",
+              "cell_set": "refined_fdr_opponent.csv significant"},
+             {"status": "success", "p_value": float(u.pvalue), "n_sig": int(sig.sum()),
+              "n_cells": int(len(d)), "median_depth_sig": out[animal]["median_sig"],
+              "median_depth_other": out[animal]["median_other"]},
+             float(u.pvalue), _fingerprint(dsm), module="paper.depth_profile")
+        print(f"depth {animal}: identity median {out[animal]['median_sig']:.0f} um vs "
+              f"{out[animal]['median_other']:.0f} um, p {u.pvalue:.3f}", flush=True)
+    _save("depth", out)
+
+
+# --------------------------------------------------------------------------
+STAGES = ["ladder", "time", "days", "sources", "power", "depth"]
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("stages", nargs="+", choices=STAGES)
+    p.add_argument("--refresh", action="store_true")
+    p.add_argument("--jobs", type=int, default=6)
+    args = p.parse_args(argv)
+    for st in args.stages:
+        print(f"=== {st} ===", flush=True)
+        if st == "ladder":
+            stage_ladder(args.refresh)
+        elif st == "time":
+            stage_time(args.refresh)
+        elif st == "days":
+            stage_days(args.refresh, args.jobs)
+        elif st == "sources":
+            stage_sources(args.refresh)
+        elif st == "power":
+            stage_power(args.refresh)
+        elif st == "depth":
+            stage_depth(args.refresh)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

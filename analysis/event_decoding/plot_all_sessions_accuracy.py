@@ -36,6 +36,15 @@ base of each bar. The p-values are **uncorrected**: about 5% of cells pass by
 chance alone, and at 100 shuffles no cell can survive BH-FDR across ~150-370
 cells (``fdr_resolution``). Outputs then carry a ``_shuf<N>`` suffix.
 
+**Group decoding** (``--labels group``): own vs other housing group instead of
+the top-2 partners, only on recordings from the merge day on (cohort 7
+20251216, cohort 9 20260929), when both groups share the arena. Group
+membership is ``GROUPS`` (from the scored files' ``group_id_*`` columns). Every
+partner is pooled, and a class needs at least ``--min_events_per_class``
+events. The decoder's own ``label_mode='group'`` is not used (see
+``GroupLabelEvents``). Outputs are named ``ec_group_*``. Classes are usually
+imbalanced, so read plain accuracy against the majority-class line.
+
 **FDR-corrected significance** (``--fdr``, needs ``--n_shuffles``): a staged
 permutation refinement per animal/recording, through
 ``refine_permutation_fdr.refine``. Cells with p < ``--screen_p`` at the first
@@ -107,6 +116,20 @@ COHORT9_CONFIG = "config/cohort9_paths.json"
 #: Pass ``--exclude`` with no names to include it again.
 EXCLUDED_ANIMALS = ("rat613",)
 
+#: Housing groups before the merge, read from the scored files' ``group_id_initiator`` /
+#: ``group_id_victim`` columns (cohort 7 20251216, cohort 9 20260929; they agree with
+#: ``scripts/paper/make_figure.py`` GROUP_A/B). Cohort 7 rats 621 and 633 were removed
+#: before the merge.
+GROUPS = {
+    "cohort7": {**{f"rat{n}": "A" for n in (613, 615, 616, 617, 620, 621)},
+                **{f"rat{n}": "B" for n in (629, 630, 631, 633, 634, 635)}},
+    "cohort9": {**{f"rat{n}": "A" for n in (5673, 5675, 5678, 5679, 5680, 5682)},
+                **{f"rat{n}": "B" for n in (4672, 4673, 4676, 4677, 4678, 4679)}},
+}
+#: First day the two groups share the arena (door opened).
+MERGE_DAY = {"cohort7": "20251216", "cohort9": "20260929"}
+OWN, OTHER = "own group", "other group"
+
 BAR_COLOR = "#2a78d6"
 SIG_COLOR = "#d1352b"
 INK = "#0b0b0b"
@@ -131,6 +154,10 @@ def cohort7_targets() -> List[Tuple[str, str]]:
             if a.get("loadable") and (a.get("n_quality_cells") or 0) > 0:
                 out.append((a["animal"], rec))
     return sorted(out, key=lambda x: (x[1], x[0]))
+
+
+def _cohort_of(config_path: Optional[str]) -> str:
+    return "cohort9" if config_path == COHORT9_CONFIG else "cohort7"
 
 
 def split_held_out(targets: List[Tuple[str, str, Optional[str]]]):
@@ -169,6 +196,51 @@ def _load_events(dm, source: str):
             "FERAL reciprocal")
 
 
+class GroupLabelEvents:
+    """Events whose ``extract_opponent_labels`` returns own vs other group.
+
+    Passed to ``decode_opponent_identity_population`` (``label_mode='opponent'``,
+    no ``max_opponents``) in place of the events object, so every later step
+    (ephys-range filtering, the per-class minimum, the decode itself) runs
+    unchanged on the group labels. ``label_mode='group'`` is not used, because it
+    splits by numeric ID over whichever rats the focal animal met that day, and
+    that is not the housing group (rat631's cage-mates 629 and 630 land in the
+    "other" half whenever part of group A is missing).
+    """
+
+    def __init__(self, events, groups: Dict[str, str]):
+        self._events = events
+        self._groups = groups
+        self.composition: Dict[str, Dict[str, int]] = {}
+        self.n_unknown = 0
+
+    def extract_opponent_labels(self, animal_of_interest, behavior_type=None,
+                                min_events_per_class: int = 5, ephys_time_range=None):
+        from video.behavioral_events import canonical_rat_id
+
+        start, end, opp = self._events.extract_opponent_labels(
+            animal_of_interest, behavior_type, 1, ephys_time_range=ephys_time_range)
+        empty = (np.array([]), np.array([]), np.array([]))
+        focal = self._groups.get(canonical_rat_id(animal_of_interest))
+        if focal is None:
+            raise ValueError(f"focal {animal_of_interest!r} is in no housing group")
+        if len(opp) == 0:
+            return empty
+        grp = np.array([self._groups.get(str(o)) for o in opp], dtype=object)
+        known = np.array([g is not None for g in grp], dtype=bool)
+        self.n_unknown = int(np.sum(~known))
+        start, end, opp, grp = start[known], end[known], np.asarray(opp)[known], grp[known]
+        labels = np.where(grp == focal, OWN, OTHER)
+        self.composition = {lab: dict(zip(*np.unique(opp[labels == lab], return_counts=True)))
+                            for lab in (OWN, OTHER)}
+        n_own, n_other = int(np.sum(labels == OWN)), int(np.sum(labels == OTHER))
+        if min(n_own, n_other) < min_events_per_class:
+            # Raised (not an empty return) so the reason survives into the summary.
+            raise ValueError(f"Fewer than 2 classes with >= {min_events_per_class} events: "
+                             f"{OWN} {n_own}, {OTHER} {n_other}")
+        return start, end, labels
+
+
 def run_one(animal: str, rec: str, config_path: Optional[str], params: Dict,
             cache_dir: str, force: bool) -> Dict:
     cache_file = Path(cache_dir) / violins._cache_key(animal, rec, params)
@@ -186,14 +258,23 @@ def run_one(animal: str, rec: str, config_path: Optional[str], params: Dict,
         ks = load_kilosort_data(dm.get_kilosort_path())
         sync = DataSyncManager(dm, dio_channel=1)
         behavior.synchronize_with_ephys(sync, create_new_columns=True)
+        by_group = params.get("labels") == "group"
+        if by_group:
+            behavior = GroupLabelEvents(behavior, GROUPS[_cohort_of(config_path)])
         res = decode_opponent_identity_population(
             ks_data=ks, behavior_data=behavior, animal_of_interest=animal.replace("rat", ""),
             behavior_type="EC", use_quality_cells=True, alignment="start",
             time_window=tuple(params["time_window"]), time_bin_size=params["time_bin_size"],
             cv_folds=params["cv_folds"], min_events_per_class=params["min_events_per_class"],
-            max_opponents=2, n_shuffles=0, seed=0)
+            max_opponents=params["max_opponents"], n_shuffles=0, seed=0)
         res["_group"] = {"animal_id": animal, "session_id": rec, "recording_id": dm.recording_id,
                          "config_path": config_path, "event_source": source_label}
+        if by_group:
+            # Counted before the ephys-range filter, so they can exceed the decoded n.
+            res["_group"]["composition"] = {
+                k: {str(o): int(n) for o, n in v.items()}
+                for k, v in behavior.composition.items()}
+            res["_group"]["n_unknown_partner"] = behavior.n_unknown
     except Exception as exc:  # noqa: BLE001 - one recording must not stop the rest
         res = {"status": "failed", "error": repr(exc), "traceback": traceback.format_exc()}
     res.setdefault("_group", {"animal_id": animal, "session_id": rec,
@@ -310,7 +391,8 @@ def summarize_group(res: Dict) -> Dict:
     g = res.get("_group", {})
     row = {"animal": g.get("animal_id"), "recording": g.get("session_id"),
            "cohort": "cohort9" if g.get("config_path") == COHORT9_CONFIG else "cohort7",
-           "event_source": g.get("event_source"), "status": res.get("status")}
+           "event_source": g.get("event_source"), "status": res.get("status"),
+           "by_group": "composition" in g}
     if res.get("status") != "success":
         row["error"] = str(res.get("error"))[:200]
         return row
@@ -351,6 +433,9 @@ def summarize_group(res: Dict) -> Dict:
     row.update({
         "n_cells": int(bal.size), "n_events": int(bs["n_events"]),
         "opponents": " v ".join(f"{k} {n}" for k, n in counts.items()),
+        "partners": "; ".join(f"{k}: " + ", ".join(f"{o.replace('rat', '')} {n}"
+                                                   for o, n in sorted(v.items()))
+                              for k, v in g.get("composition", {}).items()) or None,
         "majority_baseline": majority,
         "mean_accuracy": float(np.mean(acc)) if acc.size else np.nan,
         "frac_accuracy_above_majority": float(np.mean(acc > majority)) if acc.size else np.nan,
@@ -424,6 +509,9 @@ def grid_figure(rows: List[Dict], metric: str, cohort: str, held: List[Tuple],
                 if r is not None:
                     reason = r.get("error", "no cells")
                     reason = ("no EC events" if "No events" in reason else
+                              "too few EC with one group\n"
+                              + reason.split(": ", 1)[1].rstrip("')\"")
+                              if OWN in reason and ": " in reason else
                               "< 2 opponents with >= 5 EC" if "classes" in reason.lower() else
                               reason.split("(")[0][:28])
                     ax.text(0.5, 0.5, f"{animal}\n{reason}", ha="center", va="center",
@@ -453,8 +541,10 @@ def grid_figure(rows: List[Dict], metric: str, cohort: str, held: List[Tuple],
         colours = (f"red = cells with permutation p < {p_threshold:g} (uncorrected, {n_shuf} "
                    f"label shuffles per cell, test scores accuracy; ~{p_threshold:.0%} expected "
                    f"by chance),\nblue = the rest")
-    fig.suptitle(f"{cohort}: per-cell {METRICS[metric].lower()}, encounter (EC) events, top-2 "
-                 f"opponents.\n{colours}; black = mean; grey dashed = "
+    what = ("own vs other housing group, merged sessions"
+            if any(r.get("by_group") for r in rows) else "top-2 opponents")
+    fig.suptitle(f"{cohort}: per-cell {METRICS[metric].lower()}, encounter (EC) events, "
+                 f"{what}.\n{colours}; black = mean; grey dashed = "
                  f"{'chance 0.5' if metric == 'balanced_accuracy' else 'majority-class rate'}."
                  + "\n" + " ".join(notes), fontsize=7, color=INK, x=0.01, ha="left")
     fig.tight_layout(rect=(0, 0, 1, 0.975))
@@ -468,7 +558,8 @@ def group_figure(r: Dict, p_threshold: float = 0.05) -> plt.Figure:
         _hist(ax, r[metric], base, label, *_sig_mask(r, p_threshold))
         ax.set_xlabel(METRICS[metric], fontsize=7, color=INK_SECONDARY)
     axes[0].set_ylabel("Cells", fontsize=7, color=INK_SECONDARY)
-    fig.suptitle(f"{r['animal']} {r['recording']}: EC top-2 opponents ({r['opponents']}), "
+    what = "own vs other group" if r.get("by_group") else "top-2 opponents"
+    fig.suptitle(f"{r['animal']} {r['recording']}: EC {what} ({r['opponents']}), "
                  f"{r['n_cells']} quality cells, events: {r['event_source']}"
                  + (f"\nred = BH-FDR q < {r['fdr_alpha']:g} within this recording (staged "
                     f"permutations up to {r['max_n_shuffles']}, test scores accuracy)"
@@ -505,6 +596,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                    help="Label shuffles per cell for a per-cell permutation p-value "
                         "(default 0 = off); cells with p < --p_threshold are drawn red.")
     p.add_argument("--p_threshold", type=float, default=0.05)
+    p.add_argument("--labels", choices=("opponent", "group"), default="opponent",
+                   help="'opponent': top-2 partners. 'group': own vs other housing group "
+                        "(GROUPS), on recordings from the merge day on only.")
     p.add_argument("--fdr", action="store_true",
                    help="Staged permutation refinement and BH-FDR per animal/recording "
                         "(needs --n_shuffles); red then marks q < --fdr_alpha.")
@@ -525,12 +619,17 @@ def main(argv: Optional[List[str]] = None) -> int:
               "time_window": [-1.0, 2.0], "time_bin_size": 0.5, "cv_folds": 5,
               "min_events_per_class": args.min_events_per_class, "use_quality_cells": True,
               "feral_min_support": "reciprocal"}
+    if args.labels == "group":  # opponent params stay as they were, so their caches hold
+        params.update(labels="group", max_opponents=None, groups=GROUPS)
+    stem = "ec_group" if args.labels == "group" else "ec_top2"
     targets: List[Tuple[str, str, Optional[str]]] = []
     if "cohort7" in args.cohorts:
         targets += [(a, r, None) for a, r in cohort7_targets()]
     if "cohort9" in args.cohorts:
         targets += [(a, r, COHORT9_CONFIG) for a, r in COHORT9_TARGETS]
     targets = [t for t in targets if t[0] not in excluded]
+    if args.labels == "group":
+        targets = [t for t in targets if t[1][:8] >= MERGE_DAY[_cohort_of(t[2])]]
 
     allowed, held = split_held_out(targets)
     print(f"{len(targets)} animal-recordings; {len(held)} held out (skipped); "
@@ -580,11 +679,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         held_c = [h for h in held if (cohort == "cohort9") == h[1].startswith("2026")]
         for metric in METRICS:
             _save(grid_figure(rows, metric, cohort, held_c, excluded, args.p_threshold),
-                  out_dir / f"{cohort}_ec_top2_{metric}{tag}_grid.png")
+                  out_dir / f"{cohort}_{stem}_{metric}{tag}_grid.png")
     for r in results:
         if r["status"] == "success" and r["n_cells"]:
             _save(group_figure(r, args.p_threshold), out_dir / "per_group" /
-                  f"ec_top2_{r['animal']}_{r['recording']}{tag}.png", pdf=False)
+                  f"{stem}_{r['animal']}_{r['recording']}{tag}.png", pdf=False)
 
     table = pd.DataFrame([{k: v for k, v in r.items() if k not in (*METRICS, "p", "q")}
                           for r in results])
@@ -592,7 +691,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                "error": why} for a, rec, why in held])
     table = pd.concat([table, held_rows], ignore_index=True).sort_values(
         ["cohort", "recording", "animal"], na_position="last")
-    table.to_csv(out_dir / f"ec_top2_summary{tag}.csv", index=False)
+    table.to_csv(out_dir / f"{stem}_summary{tag}.csv", index=False)
     print(f"Wrote {out_dir}", flush=True)
     return 0
 

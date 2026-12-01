@@ -57,6 +57,11 @@ LADDER = [("rat631", "20251216", None), ("rat630", "20251216", None),
           ("rat4679", "20260929", "config/cohort9_paths.json")]
 RUNGS = ["published", "block_null", "time_folds", "baseline", "circular_shift", "matched"]
 HAS_TRACKING = {"rat631", "rat630"}
+# Time course only, added 2026-12-01 for Figure 3 version 2 (all five merge-day sessions).
+# Misha asked for these after the three LADDER results were known, so the family is
+# extended on the record rather than re-declared.
+TIME_EXTRA = [("rat4678", "20260929", "config/cohort9_paths.json"),
+              ("rat5675", "20260929", "config/cohort9_paths.json")]
 
 
 # --------------------------------------------------------------------------
@@ -260,8 +265,17 @@ def stage_time(refresh: bool) -> None:
                    notes="One test per rat: smallest max-statistic-corrected p over windows "
                          f"(centres {T_CENTERS[0]}..{T_CENTERS[-1]} s, width {WIN_S} s), "
                          "time-contiguous folds, 15-min block label shuffle.")
+    targets = LADDER + TIME_EXTRA
+    nb = _notebook()
+    if nb.family_denominator(fam)["n_declared"] < len(targets):
+        added = nb.declare_family_tests(
+            fam, [f"{a}|{s}|time_resolved" for a, s, _ in TIME_EXTRA], declared_by=DECLARED_BY,
+            extend=True, budget_max_tests=len(targets),
+            notes="Figure 3 version 2, panel c: the other two merge-day rats, same settings; "
+                  "requested 2026-12-01, after the first three results were known")
+        print(f"extended family {fam}: +{len(added)} tests", flush=True)
     pad = (float(T_CENTERS[0] - WIN_S / 2), float(T_CENTERS[-1] + WIN_S / 2))
-    for animal, session, config in LADDER:
+    for animal, session, config in targets:
         name = f"time_{animal}_{session}"
         if _load(name) is not None and not refresh:
             print(f"{name}: cached", flush=True)

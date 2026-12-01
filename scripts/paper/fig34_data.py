@@ -17,6 +17,7 @@ holdout gate (``LabNotebook.assert_not_held_out``) runs before anything is read.
 
     python scripts/paper/fig34_data.py            # writes results/paper/data/fig34/<rat>.pkl
     python scripts/paper/fig34_data.py --refresh
+    python scripts/paper/fig34_data.py --refresh --rats rat4679
 """
 
 from __future__ import annotations
@@ -42,9 +43,10 @@ RATS = [("rat631", "20251216", "cohort 7"), ("rat630", "20251216", "cohort 7"),
         ("rat4678", "20260929", "cohort 9"), ("rat4679", "20260929", "cohort 9"),
         ("rat5675", "20260929", "cohort 9")]
 # units whose spike trains are kept for rasters: the ones the manuscript names (Section
-# 2.5), the v2 figure's examples, and the candidates compared for Figure 3 panel e
+# 2.5), the v2 figure's examples, the candidates compared for Figure 3 panel e, and
+# Figure 3 version 2's panel a (rat4679 unit 760)
 EXAMPLES = {"rat631": [1140, 862, 669, 1016, 955, 1170, 1119], "rat630": [414, 321, 366],
-            "rat4678": [237, 95, 96], "rat4679": [918, 924, 272, 816, 761, 115],
+            "rat4678": [237, 95, 96], "rat4679": [918, 924, 272, 816, 761, 115, 760],
             "rat5675": [599, 961, 348, 700]}
 WINDOW = (-3.0, 4.0)          # s around encounter onset
 BIN_S = 0.05
@@ -170,10 +172,13 @@ def one_rat(animal: str, session: str, cohort: str) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--refresh", action="store_true")
+    ap.add_argument("--rats", nargs="+", default=None, help="only these rats, e.g. rat4679")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING)
     OUT.mkdir(parents=True, exist_ok=True)
     for animal, session, cohort in RATS:
+        if args.rats and animal not in args.rats:
+            continue
         f = OUT / f"{animal}.pkl"
         if f.exists() and not args.refresh:
             print(f"{animal}: cached", flush=True)

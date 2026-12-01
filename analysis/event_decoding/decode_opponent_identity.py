@@ -53,7 +53,17 @@ from analysis.event_decoding._lda_decoding import (
     single_cell_lda_decode,
 )
 from analysis._common._stats_utils import majority_class_baseline
-from ingestion.kilosort_data_import import DEFAULT_QUALITY_THRESHOLDS
+from ingestion import kilosort_data_import as _kilosort_data_import
+
+DEFAULT_QUALITY_THRESHOLDS = getattr(
+    _kilosort_data_import,
+    'DEFAULT_QUALITY_THRESHOLDS',
+    {
+        'min_firing_rate': 0.5,
+        'min_presence_ratio': 0.8,
+        'max_cv_isi': 5.0,
+    },
+)
 from analysis.event_decoding.decoding_plots import (
     plot_best_cells_decoding,
     plot_decoding_accuracy_distribution,

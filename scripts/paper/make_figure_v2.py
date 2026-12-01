@@ -75,9 +75,14 @@ EXAMPLE_CELLS = (669, 1016)
 NAME_TAG_CELL, NAME_TAG_OPP = 955, "rat613"
 
 # Quality-cell criteria applied by every analysis (DEFAULT_QUALITY_THRESHOLDS)
-# and the two reference limits that are drawn but were never applied.
+# and the two reference limits that are drawn but were never applied. The panel
+# does not say which is which (Misha, 2026-11-30); the legend has to.
+FANO_COL = "fano_factor_short"          # 0.5-s bins, the decoding bin (quality_metrics.FANO_BIN_S)
 APPLIED = {"presence_ratio": 0.8, "cv_isi": 5.0}
-REFERENCE = {"rpv_ratio": 0.5, "fano_factor": 5.0}
+REFERENCE = {"rpv_ratio": 0.5, FANO_COL: 5.0}
+# rat613 is left out of panel a (Misha, 2026-11-30): 94% of its quality cells have
+# Fano and CV ISI both near 1 on all 17 recordings, i.e. constant-rate random firing.
+QUALITY_EXCLUDED = ("rat613",)
 
 
 # --------------------------------------------------------------------------
@@ -123,23 +128,28 @@ def quality_table() -> pd.DataFrame:
     f = DATA / "quality_metrics_cohort7.pkl"
     if not f.exists():
         raise FileNotFoundError(f"{f} is missing; run scripts/paper/quality_metrics.py first")
-    return _pkl(f)["table"]
+    d = _pkl(f)
+    if FANO_COL not in d["table"] or d.get("fano_bin_s") != 0.5:
+        raise ValueError(f"{f} has no 0.5-s Fano factor; rerun scripts/paper/quality_metrics.py")
+    return d["table"]
 
 
 def panel_a(fig, spec) -> None:
-    t = quality_table()
+    full = quality_table()
+    _expect("clusters before exclusion", len(full), 16911)
+    t = full[~full.animal.isin(QUALITY_EXCLUDED)]
     q = t[t.quality]
     n_rec = t.groupby(["animal", "recording"]).ngroups
-    _expect("clusters", len(t), 16911)
-    _expect("quality cells", len(q), 11880)
-    _expect("animal-recordings", n_rec, 62)
+    _expect("clusters", len(t), 13710)
+    _expect("quality cells", len(q), 9099)
+    _expect("animal-recordings", n_rec, 45)
     gs = spec.subgridspec(1, 4, wspace=0.42)
     # (column, x label, bins, log x, threshold, applied?, which side passes)
     specs = [
         ("rpv_ratio", "Refractory contamination ratio", np.logspace(-3, 2, 41), True,
          REFERENCE["rpv_ratio"], False, "below"),
-        ("fano_factor", "Fano factor (1-s bins)", np.logspace(np.log10(0.5), 2.5, 41), True,
-         REFERENCE["fano_factor"], False, "below"),
+        (FANO_COL, "Fano factor (0.5-s bins)", np.logspace(np.log10(0.5), 2.5, 41), True,
+         REFERENCE[FANO_COL], False, "below"),
         ("cv_isi", "CV of inter-spike interval", np.logspace(np.log10(0.5), 2.5, 41), True,
          APPLIED["cv_isi"], True, "below"),
         ("presence_ratio", "Presence ratio (1-min bins)", np.linspace(0, 1, 41), False,
@@ -163,33 +173,32 @@ def panel_a(fig, spec) -> None:
         ax.yaxis.set_major_locator(plt.MaxNLocator(3, integer=True))
         ax.yaxis.set_major_formatter(plt.FuncFormatter(
             lambda v, _: f"{v / 1000:g}k" if v >= 1000 else f"{v:g}"))
-        ax.axvline(thr, color=BLACK if applied else GREY, lw=0.8, ls=DASH)
+        ax.axvline(thr, color=BLACK, lw=0.8, ls=DASH)
         pass_all = (t[col] <= thr).mean() if side == "below" else (t[col] >= thr).mean()
-        pass_q = (q[col] <= thr).mean() if side == "below" else (q[col] >= thr).mean()
-        sym = "≤" if side == "below" else "≥"
-        note = (f"{sym} {thr:g}, applied" if applied else f"{sym} {thr:g}, not applied")
-        frac = (f"{100 * pass_q:.0f}% of quality\ncells" if not applied
-                else f"{100 * pass_all:.0f}% of clusters")
+        note = f"{'≤' if side == 'below' else '≥'} {thr:g}"
+        frac = f"{100 * pass_all:.0f}% of clusters"      # every metric over all sorted clusters
         # the note sits on the failing side of the line, where the bars are low
         ax.text(0.99 if side == "below" else 0.02, 0.99, f"{note}\n{frac}", transform=ax.transAxes,
                 ha="right" if side == "below" else "left", va="top", fontsize=SMALL_PT,
-                color=BLACK if applied else "#555555", linespacing=1.1)
+                color=BLACK, linespacing=1.1)
         ax.set_xlabel(xlabel, fontsize=TICK_PT, linespacing=1.05)
         if k == 0:
             ax.set_ylabel("Clusters")
             ax.set_xticks([1e-3, 1e-1, 1e1], ["≤0.001", "0.1", "10"])
             ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.02), ncol=2, borderaxespad=0,
                       handlelength=0.9, handleheight=0.7, columnspacing=1.2, handletextpad=0.4)
-        if col in ("fano_factor", "cv_isi"):
+        if col in (FANO_COL, "cv_isi"):
             ax.set_xticks([1, 10, 100], ["1", "10", "100"])
     fig.text(spec.get_position(fig).x1, spec.get_position(fig).y1 + 0.008,
              f"{len(t):,} clusters, {len(q):,} quality cells; {n_rec} animal-recordings, "
              f"{t.animal.nunique()} rats, {t.date.nunique()} days",
              ha="right", va="bottom", fontsize=TICK_PT)
-    _expect("quality cells within the refractory reference (%)",
-            round(100 * float((q.rpv_ratio <= REFERENCE["rpv_ratio"]).mean())), 98)
-    _expect("quality cells within the Fano reference (%)",
-            round(100 * float((q.fano_factor <= REFERENCE["fano_factor"]).mean())), 68)
+    _expect("clusters within each limit (%): contamination, Fano, CV ISI, presence",
+            [round(100 * float((t.rpv_ratio <= REFERENCE["rpv_ratio"]).mean())),
+             round(100 * float((t[FANO_COL] <= REFERENCE[FANO_COL]).mean())),
+             round(100 * float((t.cv_isi <= APPLIED["cv_isi"]).mean())),
+             round(100 * float((t.presence_ratio >= APPLIED["presence_ratio"]).mean()))],
+            [89, 84, 87, 82])
 
 
 # --------------------------------------------------------------------------

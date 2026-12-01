@@ -24,6 +24,30 @@ not a significance test.
 before any data is read. Reserved days (cohort 7 Dec 12/15/19/22 as of
 2026-11-30) are skipped and listed, never decoded.
 
+**rat613 is excluded by default** (decision 2026-11-30; its units look like
+noise). ``--exclude`` with no names brings it back.
+
+**Per-cell significance** (``--n_shuffles N``): a label-permutation p-value per
+cell, computed from each cached decode's own events and labels (no event
+reload, no re-sync; Kilosort from its pkl), identical to the decoder's own
+``n_shuffles`` path (``seed=0``, ``null_mode='per_cell'``). The test scores
+plain accuracy. Cells with p < ``--p_threshold`` are stacked in red at the
+base of each bar. The p-values are **uncorrected**: about 5% of cells pass by
+chance alone, and at 100 shuffles no cell can survive BH-FDR across ~150-370
+cells (``fdr_resolution``). Outputs then carry a ``_shuf<N>`` suffix.
+
+**FDR-corrected significance** (``--fdr``, needs ``--n_shuffles``): a staged
+permutation refinement per animal/recording, through
+``refine_permutation_fdr.refine``. Cells with p < ``--screen_p`` at the first
+``--n_shuffles`` get 1,000 fresh shuffles. The cells that can still pass BH in
+the best case (Clopper-Pearson lower bound <= C * alpha / m) then get
+``fdr_resolution(m)['recommended_n_shuffles']`` (about 20 m) shuffles, enough
+for a lone cell to reach q < alpha. Each stage draws fresh permutations, and a
+cell's p comes from the last stage it reached. BH is applied separately per
+animal/recording, over all m tested cells, including those dropped at the
+screen. Red then marks q < ``--fdr_alpha``, and outputs carry ``_fdr``. The
+checkpoints sit under ``<cache_dir>/refined/``.
+
 Outputs in ``--out_dir`` (default ``results/event_decoding/all_sessions``):
 
 * ``<cohort>_ec_top2_<metric>_grid.png/.pdf`` -- one panel per
@@ -44,6 +68,8 @@ Example
 ::
 
     python analysis/event_decoding/plot_all_sessions_accuracy.py --jobs 6
+    python analysis/event_decoding/plot_all_sessions_accuracy.py --cohorts cohort7 \\
+        --n_shuffles 100 --jobs 8
 """
 
 from __future__ import annotations
@@ -76,11 +102,17 @@ COHORT9_TARGETS = [("rat4678", "20260929_095542"), ("rat4679", "20260929_095542"
                    ("rat5675", "20260929_095542")]
 COHORT9_CONFIG = "config/cohort9_paths.json"
 
+#: Excluded by Misha's decision (2026-11-30): 94% of rat613's quality cells have
+#: Fano ~ 1 and CV ISI ~ 1 on every recording, i.e. they look like noise.
+#: Pass ``--exclude`` with no names to include it again.
+EXCLUDED_ANIMALS = ("rat613",)
+
 BAR_COLOR = "#2a78d6"
+SIG_COLOR = "#d1352b"
 INK = "#0b0b0b"
 INK_SECONDARY = "#52514e"
 INK_MUTED = "#8a8980"
-BASELINE_COLOR = "#d1352b"
+BASELINE_COLOR = INK_SECONDARY
 BINS = np.linspace(0.0, 1.0, 41)
 METRICS = {"accuracy": "Accuracy", "balanced_accuracy": "Balanced accuracy"}
 
@@ -176,6 +208,100 @@ def run_one(animal: str, rec: str, config_path: Optional[str], params: Dict,
     return res
 
 
+def add_significance(res: Dict, params: Dict, n_shuffles: int, cache_dir: str,
+                     force: bool) -> Dict:
+    """Per-cell label-permutation p-values for a cached decode, cached on their own.
+
+    Reuses the decode's own selected events (``event_times`` on the ephys
+    clock, ``labels``) and its successful cells, so no events are reloaded
+    and nothing is re-synchronised; only the Kilosort data is read (from its
+    ``kilosort_processed_*.pkl``). The call is the one
+    ``decode_opponent_identity_population`` makes with ``n_shuffles > 0``
+    (same cells, events, folds, ``seed=0``, ``null_mode='per_cell'``), so the
+    p-values equal a fresh run's. The test scores plain accuracy.
+    """
+    g = res["_group"]
+    cache_file = Path(cache_dir) / violins._cache_key(
+        g["animal_id"], g["session_id"], {**params, "n_shuffles": n_shuffles,
+                                          "null_mode": "per_cell", "seed": 0})
+    if cache_file.exists() and not force:
+        sig = violins._load_result_pickle(cache_file)
+    else:
+        from analysis.event_decoding._lda_decoding import compute_population_significance
+        from ingestion.data_paths import DataStorageManager
+        from ingestion.kilosort_data_import import load_kilosort_data
+
+        dm = DataStorageManager(g["animal_id"].replace("rat", ""), g["session_id"],
+                                config_path=g.get("config_path"))
+        ks = load_kilosort_data(dm.get_kilosort_path())
+        thresholds = res["parameters"].get("quality_thresholds")
+        cluster_ids, spikes = ks.get_filtered_cells_spike_times(**thresholds)
+        sig = compute_population_significance(
+            spike_times_list=spikes, cluster_ids=cluster_ids,
+            event_times=np.asarray(res["event_times"]), labels=np.asarray(res["labels"]),
+            successful_cluster_ids=res["successful_cells"],
+            time_window=tuple(params["time_window"]), time_bin_size=params["time_bin_size"],
+            cv_folds=params["cv_folds"], n_shuffles=n_shuffles, seed=0, null_mode="per_cell")
+        sig.pop("null_matrix", None)
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(cache_file, "wb") as fh:
+            pickle.dump(sig, fh)
+    res = dict(res)
+    res["significance"] = sig["per_cell"]
+    res["significance_population"] = sig["population"]
+    res["significance_resolution"] = sig["resolution"]
+    res["_n_shuffles"] = n_shuffles
+    return res
+
+
+def add_refined_fdr(res: Dict, params: Dict, n_shuffles: int, cache_dir: str, alpha: float,
+                    screen_p: float, n_jobs: int, force: bool) -> Dict:
+    """Staged permutation refinement plus BH-FDR within this animal/recording.
+
+    Runs in the main process (``refine`` parallelises over cells with joblib).
+    The cached table is keyed on every parameter that changes the answer.
+    """
+    from types import SimpleNamespace
+
+    from analysis.event_decoding import refine_permutation_fdr as rpf
+
+    g = res["_group"]
+    rparams = {"screen_p": screen_p, "first_stage": 1000, "growth": 10, "alpha": alpha,
+               "seed": 0}
+    key = violins._cache_key(g["animal_id"], g["session_id"],
+                             {**params, "n_shuffles": n_shuffles, "null_mode": "per_cell",
+                              "seed": 0, "refine": rparams})
+    out = Path(cache_dir) / "refined" / key
+    if out.exists() and not force:
+        table = pd.read_pickle(out)
+    else:
+        ckpt_dir = out.with_suffix("")  # one checkpoint folder per parameter set
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        table = rpf.refine(
+            g["animal_id"], g["session_id"], res,
+            {"n_shuffles": n_shuffles, "seed": 0, "cv_folds": params["cv_folds"],
+             "time_window": params["time_window"], "time_bin_size": params["time_bin_size"]},
+            SimpleNamespace(n_jobs=n_jobs, **rparams), ckpt_dir)
+        table.to_pickle(out)
+    res = dict(res)
+    res["refined"] = table
+    res["_fdr_alpha"] = alpha
+    return res
+
+
+def run_group(animal: str, rec: str, config_path: Optional[str], params: Dict,
+              cache_dir: str, force: bool, n_shuffles: int) -> Dict:
+    res = run_one(animal, rec, config_path, params, cache_dir, force)
+    if n_shuffles > 0 and res.get("status") == "success":
+        try:
+            res = add_significance(res, params, n_shuffles, cache_dir, force)
+        except Exception as exc:  # noqa: BLE001
+            res = dict(res)
+            res["_significance_error"] = repr(exc)
+            res["_significance_traceback"] = traceback.format_exc()
+    return res
+
+
 # ---------------------------------------------------------------------------
 # Summaries and plots
 # ---------------------------------------------------------------------------
@@ -192,9 +318,34 @@ def summarize_group(res: Dict) -> Dict:
     cells = list(res["successful_cells"])
     bs = res["behavioral_summary"]
     counts = {str(k): int(v) for k, v in bs["class_counts"].items()}
+    vals = {m: np.array([cr[c].get(m, np.nan) for c in cells], dtype=float) for m in METRICS}
+    ok = np.isfinite(vals["accuracy"]) & np.isfinite(vals["balanced_accuracy"])
     for m in METRICS:
-        v = np.array([cr[c].get(m, np.nan) for c in cells], dtype=float)
-        row[m] = v[np.isfinite(v)]
+        row[m] = vals[m][ok]
+    sig = res.get("significance")
+    if res.get("_significance_error"):
+        row["significance_error"] = res["_significance_error"][:200]
+    if sig:
+        p = np.array([sig.get(c, {}).get("p_value", np.nan) for c in cells], dtype=float)[ok]
+        row["p"] = p
+        row["n_shuffles"] = res["_n_shuffles"]
+        row["n_p_lt_05"] = int(np.sum(p < 0.05))
+        row["frac_p_lt_05"] = float(np.mean(p < 0.05)) if p.size else np.nan
+        pop = res.get("significance_population") or {}
+        row["population_p"] = pop.get("p_value")
+    ref = res.get("refined")
+    if ref is not None:
+        from analysis._common._stats_utils import fdr_resolution
+        t = ref.set_index("cluster_id")
+        row["q"] = np.array([t["q_value"].get(c, np.nan) for c in cells], dtype=float)[ok]
+        alpha = res["_fdr_alpha"]
+        row.update({"fdr_alpha": alpha, "n_q_sig": int(np.sum(row["q"] < alpha)),
+                    "frac_q_sig": float(np.mean(row["q"] < alpha)) if ok.any() else np.nan,
+                    "n_refined_1000": int(np.sum(t["last_stage"] >= 1)),
+                    "n_refined_full": int(np.sum(t["n_shuffles"] >= fdr_resolution(
+                        len(t), 1, alpha)["recommended_n_shuffles"])),
+                    "max_n_shuffles": int(t["n_shuffles"].max()),
+                    "min_p_refined": float(t["p_value"].min())})
     acc, bal = row["accuracy"], row["balanced_accuracy"]
     majority = float(res.get("population_baseline_accuracy", np.nan))
     row.update({
@@ -221,13 +372,31 @@ def _style(ax) -> None:
     ax.set_xlim(0, 1)
 
 
-def _hist(ax, values: np.ndarray, baseline: float, baseline_label: str) -> None:
-    ax.hist(values, bins=BINS, color=BAR_COLOR, edgecolor="white", linewidth=0.4)
+def _hist(ax, values: np.ndarray, baseline: float, baseline_label: str,
+          sig: Optional[np.ndarray] = None, sig_label: str = "") -> None:
+    text = f"mean {np.mean(values):.2f}\n{baseline_label} {baseline:.2f}"
+    if sig is None:
+        ax.hist(values, bins=BINS, color=BAR_COLOR, edgecolor="white", linewidth=0.4)
+    else:
+        # Significant cells at the base of each stack, so they line up across bins.
+        ax.hist([values[sig], values[~sig]], bins=BINS, stacked=True,
+                color=[SIG_COLOR, BAR_COLOR], edgecolor="white", linewidth=0.4)
+        text += f"\n{sig_label}: {int(sig.sum())}/{sig.size} ({np.mean(sig):.0%})"
     ax.axvline(baseline, color=BASELINE_COLOR, lw=0.9, ls="--")
     ax.axvline(np.mean(values), color=INK, lw=0.9)
-    ax.text(0.02, 0.97, f"mean {np.mean(values):.2f}\n{baseline_label} {baseline:.2f}",
-            transform=ax.transAxes, va="top", ha="left", fontsize=5.5, color=INK_SECONDARY)
+    ax.text(0.02, 0.97, text, transform=ax.transAxes, va="top", ha="left", fontsize=5.5,
+            color=INK_SECONDARY)
+    ax.set_ylim(0, ax.get_ylim()[1] * 1.6)  # headroom so the text clears the bars
     _style(ax)
+
+
+def _sig_mask(row: Dict, p_threshold: float) -> Tuple[Optional[np.ndarray], str]:
+    """Red cells: q < alpha when FDR was refined, else uncorrected p < threshold."""
+    if row.get("q") is not None:
+        return row["q"] < row["fdr_alpha"], f"q<{row['fdr_alpha']:g}"
+    if row.get("p") is not None:
+        return row["p"] < p_threshold, f"p<{p_threshold:g}"
+    return None, ""
 
 
 def _metric_baseline(row: Dict, metric: str) -> Tuple[float, str]:
@@ -236,7 +405,8 @@ def _metric_baseline(row: Dict, metric: str) -> Tuple[float, str]:
     return row["majority_baseline"], "majority"
 
 
-def grid_figure(rows: List[Dict], metric: str, cohort: str, held: List[Tuple]) -> plt.Figure:
+def grid_figure(rows: List[Dict], metric: str, cohort: str, held: List[Tuple],
+                excluded: Tuple[str, ...] = (), p_threshold: float = 0.05) -> plt.Figure:
     recs = sorted({r["recording"] for r in rows})
     animals = sorted({r["animal"] for r in rows})
     by = {(r["recording"], r["animal"]): r for r in rows}
@@ -260,33 +430,51 @@ def grid_figure(rows: List[Dict], metric: str, cohort: str, held: List[Tuple]) -
                             fontsize=5.5, color=INK_MUTED, transform=ax.transAxes)
                 continue
             base, label = _metric_baseline(r, metric)
-            _hist(ax, r[metric], base, label)
+            _hist(ax, r[metric], base, label, *_sig_mask(r, p_threshold))
             src = "scored" if str(r["event_source"]).startswith("scored") else "FERAL"
             ax.set_title(f"{animal}  {r['n_cells']} cells, {src}\n{r['opponents']}",
                          fontsize=5.5, color=INK, pad=2)
             if i == len(recs) - 1:
                 ax.set_xlabel(METRICS[metric], fontsize=6, color=INK_SECONDARY)
-    held_txt = ""
+    notes = []
     if held:
-        days = sorted({h[1][:8] for h in held})
-        held_txt = f"   Held-out days not decoded: {', '.join(days)}."
-    fig.suptitle(f"{cohort}: per-cell {METRICS[metric].lower()}, encounter (EC) events, "
-                 f"top-2 opponents (blue bars = cells; black = mean; red dashed = "
-                 f"{'chance 0.5' if metric == 'balanced_accuracy' else 'majority-class rate'})"
-                 + held_txt, fontsize=7, color=INK, x=0.01, ha="left")
-    fig.tight_layout(rect=(0, 0, 1, 0.985))
+        notes.append(f"Held-out days not decoded: {', '.join(sorted({h[1][:8] for h in held}))}.")
+    if excluded:
+        notes.append(f"Excluded: {', '.join(excluded)}.")
+    n_shuf = next((r.get("n_shuffles") for r in rows if r.get("n_shuffles")), None)
+    colours = "blue bars = cells"
+    fdr_row = next((r for r in rows if r.get("q") is not None), None)
+    if fdr_row is not None:
+        colours = (f"red = cells with BH-FDR q < {fdr_row['fdr_alpha']:g} within each "
+                   f"animal/recording (staged label permutations: {n_shuf} for all cells, "
+                   f"1,000 for p < screen, then ~20 x n_cells for\nthose that could still "
+                   f"pass; test scores accuracy), blue = the rest")
+    elif n_shuf:
+        colours = (f"red = cells with permutation p < {p_threshold:g} (uncorrected, {n_shuf} "
+                   f"label shuffles per cell, test scores accuracy; ~{p_threshold:.0%} expected "
+                   f"by chance),\nblue = the rest")
+    fig.suptitle(f"{cohort}: per-cell {METRICS[metric].lower()}, encounter (EC) events, top-2 "
+                 f"opponents.\n{colours}; black = mean; grey dashed = "
+                 f"{'chance 0.5' if metric == 'balanced_accuracy' else 'majority-class rate'}."
+                 + "\n" + " ".join(notes), fontsize=7, color=INK, x=0.01, ha="left")
+    fig.tight_layout(rect=(0, 0, 1, 0.975))
     return fig
 
 
-def group_figure(r: Dict) -> plt.Figure:
+def group_figure(r: Dict, p_threshold: float = 0.05) -> plt.Figure:
     fig, axes = plt.subplots(1, 2, figsize=(5.2, 2.1))
     for ax, metric in zip(axes, METRICS):
         base, label = _metric_baseline(r, metric)
-        _hist(ax, r[metric], base, label)
+        _hist(ax, r[metric], base, label, *_sig_mask(r, p_threshold))
         ax.set_xlabel(METRICS[metric], fontsize=7, color=INK_SECONDARY)
     axes[0].set_ylabel("Cells", fontsize=7, color=INK_SECONDARY)
     fig.suptitle(f"{r['animal']} {r['recording']}: EC top-2 opponents ({r['opponents']}), "
-                 f"{r['n_cells']} quality cells, events: {r['event_source']}",
+                 f"{r['n_cells']} quality cells, events: {r['event_source']}"
+                 + (f"\nred = BH-FDR q < {r['fdr_alpha']:g} within this recording (staged "
+                    f"permutations up to {r['max_n_shuffles']}, test scores accuracy)"
+                    if r.get("q") is not None else
+                    f"\nred = permutation p < {p_threshold:g} (uncorrected, {r['n_shuffles']} "
+                    f"shuffles, test scores accuracy)" if r.get("n_shuffles") else ""),
                  fontsize=7, color=INK)
     fig.tight_layout()
     return fig
@@ -313,7 +501,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--out_dir", default="results/event_decoding/all_sessions")
     p.add_argument("--cache_dir", default=".gui_cache/all_sessions_accuracy")
     p.add_argument("--force", action="store_true")
+    p.add_argument("--n_shuffles", type=int, default=0,
+                   help="Label shuffles per cell for a per-cell permutation p-value "
+                        "(default 0 = off); cells with p < --p_threshold are drawn red.")
+    p.add_argument("--p_threshold", type=float, default=0.05)
+    p.add_argument("--fdr", action="store_true",
+                   help="Staged permutation refinement and BH-FDR per animal/recording "
+                        "(needs --n_shuffles); red then marks q < --fdr_alpha.")
+    p.add_argument("--fdr_alpha", type=float, default=0.05)
+    p.add_argument("--screen_p", type=float, default=0.05,
+                   help="Cells with p below this at --n_shuffles go on to 1,000 shuffles.")
+    p.add_argument("--fdr_jobs", type=int, default=-1, help="joblib workers for --fdr.")
+    p.add_argument("--exclude", nargs="*", default=list(EXCLUDED_ANIMALS),
+                   help=f"Animals to leave out (default: {' '.join(EXCLUDED_ANIMALS)}).")
     args = p.parse_args(argv)
+    excluded = tuple(args.exclude)
+    if args.fdr and args.n_shuffles <= 0:
+        p.error("--fdr needs --n_shuffles")
+    tag = f"_shuf{args.n_shuffles}" if args.n_shuffles > 0 else ""
+    tag += "_fdr" if args.fdr else ""
 
     params = {"source": args.source, "behavior_type": "EC", "max_opponents": 2,
               "time_window": [-1.0, 2.0], "time_bin_size": 0.5, "cv_folds": 5,
@@ -324,27 +530,46 @@ def main(argv: Optional[List[str]] = None) -> int:
         targets += [(a, r, None) for a, r in cohort7_targets()]
     if "cohort9" in args.cohorts:
         targets += [(a, r, COHORT9_CONFIG) for a, r in COHORT9_TARGETS]
+    targets = [t for t in targets if t[0] not in excluded]
 
     allowed, held = split_held_out(targets)
     print(f"{len(targets)} animal-recordings; {len(held)} held out (skipped); "
           f"{len(allowed)} to decode", flush=True)
 
     cache_dir = REPO_ROOT / args.cache_dir
-    results = []
+    results: List[Dict] = []
+    raw = []
     with ProcessPoolExecutor(max_workers=args.jobs) as pool:
-        futs = {pool.submit(run_one, a, r, c, params, str(cache_dir), args.force): (a, r)
+        futs = {pool.submit(run_group, a, r, c, params, str(cache_dir), args.force,
+                            args.n_shuffles): (a, r)
                 for a, r, c in allowed}
         for fut in as_completed(futs):
             a, r = futs[fut]
             res = fut.result()
+            if args.fdr and res.get("significance"):
+                raw.append(res)  # refined below, in this process
+                continue
             row = summarize_group(res)
             results.append(row)
             if row["status"] == "success":
                 print(f"  {a} {r}: {row['n_cells']} cells, {row['opponents']}, "
                       f"mean bal acc {row['mean_balanced_accuracy']:.3f} "
-                      f"[{row['event_source']}]", flush=True)
+                      f"[{row['event_source']}]"
+                      + (f", p<{args.p_threshold:g}: {row['n_p_lt_05']}/{row['n_cells']}"
+                         if "p" in row else "")
+                      + (f" SIGNIFICANCE FAILED {row['significance_error']}"
+                         if "significance_error" in row else ""), flush=True)
             else:
                 print(f"  {a} {r}: not decoded - {row.get('error', '')[:110]}", flush=True)
+    for res in sorted(raw, key=lambda x: (x["_group"]["session_id"], x["_group"]["animal_id"])):
+        res = add_refined_fdr(res, params, args.n_shuffles, str(cache_dir), args.fdr_alpha,
+                              args.screen_p, args.fdr_jobs, args.force)
+        row = summarize_group(res)
+        results.append(row)
+        print(f"  {row['animal']} {row['recording']}: q<{args.fdr_alpha:g} "
+              f"{row['n_q_sig']}/{row['n_cells']} (uncorrected p<0.05 {row['n_p_lt_05']}; "
+              f"{row['n_refined_1000']} to 1,000, {row['n_refined_full']} to "
+              f"{row['max_n_shuffles']})", flush=True)
 
     out_dir = REPO_ROOT / args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -354,19 +579,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             continue
         held_c = [h for h in held if (cohort == "cohort9") == h[1].startswith("2026")]
         for metric in METRICS:
-            _save(grid_figure(rows, metric, cohort, held_c),
-                  out_dir / f"{cohort}_ec_top2_{metric}_grid.png")
+            _save(grid_figure(rows, metric, cohort, held_c, excluded, args.p_threshold),
+                  out_dir / f"{cohort}_ec_top2_{metric}{tag}_grid.png")
     for r in results:
         if r["status"] == "success" and r["n_cells"]:
-            _save(group_figure(r), out_dir / "per_group" /
-                  f"ec_top2_{r['animal']}_{r['recording']}.png", pdf=False)
+            _save(group_figure(r, args.p_threshold), out_dir / "per_group" /
+                  f"ec_top2_{r['animal']}_{r['recording']}{tag}.png", pdf=False)
 
-    table = pd.DataFrame([{k: v for k, v in r.items() if k not in METRICS} for r in results])
+    table = pd.DataFrame([{k: v for k, v in r.items() if k not in (*METRICS, "p", "q")}
+                          for r in results])
     held_rows = pd.DataFrame([{"animal": a, "recording": rec, "status": "held_out",
                                "error": why} for a, rec, why in held])
     table = pd.concat([table, held_rows], ignore_index=True).sort_values(
         ["cohort", "recording", "animal"], na_position="last")
-    table.to_csv(out_dir / "ec_top2_summary.csv", index=False)
+    table.to_csv(out_dir / f"ec_top2_summary{tag}.csv", index=False)
     print(f"Wrote {out_dir}", flush=True)
     return 0
 

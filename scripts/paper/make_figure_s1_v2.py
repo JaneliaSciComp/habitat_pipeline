@@ -17,6 +17,10 @@ i-l  Refractory violations: Hill et al. (2011) contamination f_p per cluster
      (tau_R = 2 ms, tau_C = 0.25 ms; separate "0" and "undefined" bins), with
      the examples marked; ISI histograms of the quality cells with the lowest,
      median and highest f_p.
+m-p  Amplitude stability: range of the 5-min median spike amplitude (windows
+     with >= 100 spikes) as % of the unit's median; amplitude against time for
+     the quality cells with the lowest, median and highest drift, window
+     medians in black.
 
 Applied when quality cells were chosen: CV ISI, presence ratio and rate only.
 L-ratio, amplitude cutoff and f_p are descriptive; the legend has to say so.
@@ -43,7 +47,7 @@ from make_figure_v2 import (APPLIED, BLACK, BLUE, DASH, FANO_COL, LIGHT, OUT, RE
                             SMALL_PT, TICK_PT, VERMILLION, _expect, _open, _pkl, plt, sp)
 
 FIG_W = "double"
-FIG_H_MM = 132.0
+FIG_H_MM = 170.0
 SORTING = REPO / "results" / "paper" / "data" / "sorting_metrics_cohort7.pkl"
 RANKS = ("best", "ok", "worst")
 RANK_LABEL = {"best": "best", "ok": "median", "worst": "worst accepted"}
@@ -152,30 +156,69 @@ def row_amplitude(fig, spec, t, q, examples) -> None:
     _letter(fig, ax, "e")
     for k, (rank, letter) in enumerate(zip(RANKS, "fgh")):
         e = examples[rank]
-        sub = gs[k + 1].subgridspec(1, 2, width_ratios=[4, 1], wspace=0.05)
-        a1, a2 = fig.add_subplot(sub[0]), fig.add_subplot(sub[1])
-        _open(a1)
-        _open(a2)
-        tt = (e["t"] - e["t"][0]) / 3600.0
-        amp = e["amp_uv"]
-        step = max(1, len(tt) // MAX_POINTS)
-        a1.scatter(tt[::step], amp[::step], s=0.15, color=BLUE, alpha=0.25, lw=0, rasterized=True)
-        top = float(np.percentile(amp, 99.5)) * 1.15
-        a1.set_ylim(0, top)
-        a1.set_xlim(0, tt[-1])
-        a1.set_xlabel(sp.quantity_label("Time", "h"), fontsize=TICK_PT)
-        if k == 0:
-            a1.set_ylabel(sp.quantity_label("Amplitude", "µV"))
-        bins = np.linspace(0, top, 60)
-        a2.hist(amp, bins=bins, orientation="horizontal", color=BLUE)
-        a2.set_ylim(0, top)
-        a2.set_yticks([])
-        a2.set_xticks([])
-        a2.spines["bottom"].set_visible(False)
         m = e["metrics"]
-        a1.set_title(f"{RANK_LABEL[rank]}: {_short_id(e)}\ncutoff {100 * m['amp_cutoff']:.1f}%, "
-                     f"{len(tt):,} spikes", loc="left", fontsize=SMALL_PT, pad=2, linespacing=1.1)
-        _letter(fig, a1, letter, dx_mm=-6.0)
+        _amp_time(fig, gs[k + 1], e, letter, k == 0,
+                  f"{RANK_LABEL[rank]}: {_short_id(e)}\ncutoff {100 * m['amp_cutoff']:.1f}%, "
+                  f"{len(e['t']):,} spikes")
+
+
+def _amp_time(fig, cell, e, letter, ylabel, title, medians=False) -> None:
+    """Amplitude against time (rasterized, thinned), amplitude histogram on the right.
+
+    ``medians`` overlays the 5-min window medians that the drift metric uses.
+    """
+    sub = cell.subgridspec(1, 2, width_ratios=[4, 1], wspace=0.05)
+    a1, a2 = fig.add_subplot(sub[0]), fig.add_subplot(sub[1])
+    _open(a1)
+    _open(a2)
+    tt = (e["t"] - e["t"][0]) / 3600.0
+    amp = e["amp_uv"]
+    step = max(1, len(tt) // MAX_POINTS)
+    a1.scatter(tt[::step], amp[::step], s=0.15, color=BLUE, alpha=0.25, lw=0, rasterized=True)
+    if medians:
+        from analysis.unit_stability.unit_stability import amplitude_drift
+        d = amplitude_drift(e["t"], amp)
+        a1.plot((d["centers"] - e["t"][0]) / 3600.0, d["medians"], color=BLACK, lw=0.8)
+    top = float(np.percentile(amp, 99.5)) * 1.15
+    a1.set_ylim(0, top)
+    a1.set_xlim(0, tt[-1])
+    a1.set_xlabel(sp.quantity_label("Time", "h"), fontsize=TICK_PT)
+    if ylabel:
+        a1.set_ylabel(sp.quantity_label("Amplitude", "µV"))
+    a2.hist(amp, bins=np.linspace(0, top, 60), orientation="horizontal", color=BLUE)
+    a2.set_ylim(0, top)
+    a2.set_yticks([])
+    a2.set_xticks([])
+    a2.spines["bottom"].set_visible(False)
+    a1.set_title(title, loc="left", fontsize=SMALL_PT, pad=2, linespacing=1.1)
+    _letter(fig, a1, letter, dx_mm=-6.0)
+
+
+# --------------------------------------------------------------------------
+# row 4: amplitude stability (drift)
+# --------------------------------------------------------------------------
+def row_drift(fig, spec, t, q, examples, settings) -> None:
+    gs = spec.subgridspec(1, 4, wspace=0.42, width_ratios=[1.15, 1, 1, 1])
+    ax = fig.add_subplot(gs[0])
+    _open(ax)
+    _hist(ax, t, q, "amp_drift_pct", np.logspace(0, np.log10(300), 41))
+    ax.set_ylim(0, ax.get_ylim()[1] * 1.35)
+    ax.set_xticks([1, 10, 100], ["≤1", "10", "100"])
+    ax.set_xlabel("Amplitude drift (% of median)", fontsize=TICK_PT)
+    ax.set_ylabel("Clusters")
+    ax.text(0.99, 0.99, f"median {q.amp_drift_pct.median():.0f}% (quality)\n"
+            f"{t.amp_drift_pct.median():.0f}% (all)\n"
+            f"{settings['n_quality_drift_excluded']:,} quality cells < 1 h left out",
+            transform=ax.transAxes, ha="right", va="top", fontsize=SMALL_PT, linespacing=1.1)
+    for rank, letter in zip(RANKS, "nop"):
+        _mark(ax, examples[rank]["metrics"]["amp_drift_pct"], letter, y_frac=0.62)
+    _letter(fig, ax, "m")
+    for k, (rank, letter) in enumerate(zip(RANKS, "nop")):
+        e = examples[rank]
+        m = e["metrics"]
+        _amp_time(fig, gs[k + 1], e, letter, k == 0,
+                  f"{RANK_LABEL[rank]}: {_short_id(e)}\ndrift {m['amp_drift_pct']:.0f}%, "
+                  f"{len(e['t']):,} spikes", medians=True)
 
 
 # --------------------------------------------------------------------------
@@ -254,10 +297,10 @@ def build() -> plt.Figure:
     _expect("quality cells", len(q), 9099)
     _expect("animal-recordings", t.groupby(["animal", "recording"]).ngroups, 45)
     fig = plt.figure(figsize=figsize, layout="none")
-    top, bottom, gap = 12.0, 9.0, 17.0                          # mm
-    row_h = (FIG_H_MM - top - bottom - 2 * gap) / 3
+    top, bottom, gap = 12.0, 9.0, 16.0                          # mm
+    row_h = (FIG_H_MM - top - bottom - 3 * gap) / 4
     rows = []
-    for i in range(3):
+    for i in range(4):
         y1 = 1 - (top + i * (row_h + gap)) / FIG_H_MM
         rows.append(fig.add_gridspec(1, 1, left=0.065, right=0.985, top=y1,
                                      bottom=y1 - row_h / FIG_H_MM)[0])
@@ -265,7 +308,9 @@ def build() -> plt.Figure:
     row_amplitude(fig, rows[1], t, q, d["examples"]["amplitude"])
     row_refractory(fig, rows[2], t, q, d["examples"]["isi"], d["settings"])
     _section(fig, rows[1], "Spike amplitude")
+    row_drift(fig, rows[3], t, q, d["examples"]["drift"], d["settings"])
     _section(fig, rows[2], "Refractory violations")
+    _section(fig, rows[3], "Amplitude stability")
     return fig
 
 

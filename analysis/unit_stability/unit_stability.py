@@ -483,3 +483,39 @@ def batch_times(ks_folder: Path, ops: Dict[str, object]) -> np.ndarray:
     n_samples = (ts.stat().st_size - _timestamps_payload_offset(ts)) // 4
     idx = np.minimum(idx, n_samples - 1)                 # last batch is usually partial
     return _sample_counts_at(ks_folder, idx).astype(float) / SAMPLE_RATE
+
+
+def amplitude_drift(t: np.ndarray, amp: np.ndarray, win_s: float = WIN_S,
+                    min_spikes: int = 100) -> Dict[str, object]:
+    """Drift of a unit's spike amplitude across ``win_s`` windows of its own span.
+
+    Windows tile ``[t[0], t[-1]]``; a window counts only with at least
+    ``min_spikes`` spikes, so its median is not dominated by sampling noise.
+    ``range_pct`` = (max - min of the window medians) / overall median x 100;
+    ``log2_last_first`` compares the last counted window to the first.
+    NaN when fewer than two windows count. A stationary unit still has a
+    nonzero range from sampling noise, larger for low-rate units.
+    """
+    t = np.asarray(t, dtype=float)
+    a = np.asarray(amp, dtype=float)
+    nan = {"range_pct": np.nan, "log2_last_first": np.nan, "n_windows": 0,
+           "centers": np.array([]), "medians": np.array([])}
+    if len(t) < 2 * min_spikes or not t[-1] > t[0]:
+        return nan
+    n_win = max(1, int(np.ceil((t[-1] - t[0]) / win_s)))
+    w = np.minimum(((t - t[0]) // win_s).astype(np.int64), n_win - 1)
+    order = np.argsort(w, kind="stable")
+    bounds = np.searchsorted(w[order], np.arange(n_win + 1))
+    centers, meds = [], []
+    for k in range(n_win):
+        seg = a[order[bounds[k]:bounds[k + 1]]]
+        if len(seg) >= min_spikes:
+            centers.append(t[0] + (k + 0.5) * win_s)
+            meds.append(np.median(seg))
+    meds = np.asarray(meds)
+    overall = np.median(a)
+    if len(meds) < 2 or overall <= 0:
+        return {**nan, "n_windows": len(meds)}
+    return {"range_pct": float(100 * np.ptp(meds) / overall),
+            "log2_last_first": float(np.log2(meds[-1] / meds[0])) if meds[0] > 0 and meds[-1] > 0 else np.nan,
+            "n_windows": len(meds), "centers": np.asarray(centers), "medians": meds}

@@ -18,9 +18,16 @@ Per recording (cached in ``results/paper/data/sorting_metrics_cache/``, resumabl
         evenly spaced contiguous chunks holding 5 % of all spikes of the
         recording (every cluster, mua and noise included, as "other" spikes).
 
+``amp_drift_pct``   range of the 5-min median spike amplitude (windows with
+        >= 100 spikes) as % of the unit's median (``unit_stability.amplitude_drift``);
+        a lighter second pass, cached in ``sorting_metrics_drift_cache/``. Units
+        with fewer than 12 such windows (< 1 h, mostly short recordings) get NaN;
+        the uncut value is kept as ``amp_drift_pct_raw``.
+
 Example units: accepted (quality) clusters with >= 1000 spikes, ranked by
-``amp_cutoff`` (amplitude section) and by ``hill_fp`` (ISI section): best =
-lowest (ties: lower L-ratio, then more spikes), ok = median, worst = highest.
+``amp_cutoff`` (amplitude section, see ``pick_amplitude``), ``hill_fp`` (ISI
+section) and ``amp_drift_pct`` (stability section): best = lowest, ok =
+median, worst = highest (ties: most spikes).
 
 The held-out days are read for unit QA only; no events are read.
 
@@ -50,11 +57,13 @@ from analysis.unit_stability import unit_stability as us             # noqa: E40
 DATA = REPO / "results" / "paper" / "data"
 QUALITY = DATA / "quality_metrics_cohort7.pkl"
 CACHE = DATA / "sorting_metrics_cache"
+DRIFT_CACHE = DATA / "sorting_metrics_drift_cache"
 OUT = DATA / "sorting_metrics_cohort7.pkl"
 EXCLUDED = ("rat613",)                    # as make_figure_v2.QUALITY_EXCLUDED
 FRAC = 0.05
 N_CHUNKS = 20
 MIN_EXAMPLE_SPIKES = 1000
+MIN_DRIFT_WINDOWS = 12                   # >= 1 h of 5-min windows; a range over 2-10 windows is not comparable
 
 
 def quality_table() -> pd.DataFrame:
@@ -146,6 +155,39 @@ def one_recording(animal: str, rec: str, rows: pd.DataFrame, frac: float = FRAC)
                               rows.duration_s.to_numpy(), sq.TAU_R, tau_c)
     df["hill_k"], df["hill_fp"], df["hill_undefined"] = h["k"], h["fp"], h["undefined"]
     return df
+
+
+def drift_recording(animal: str, rec: str, rows: pd.DataFrame) -> pd.DataFrame:
+    """Amplitude drift of every cluster: range of 5-min median µV amplitude, % of median.
+
+    Times are Kilosort's sample index / 30 kHz (time within the recording);
+    mapping all ~35 M spikes onto the absolute clock would read the whole
+    timestamps file, and window medians don't need it.
+    """
+    from ingestion._conventions import SAMPLE_RATE
+    ks = ks_folder_of(animal, rec)
+    uvpb = sq.trodes_uv_per_bit(sq.find_trodesconf(ks).read_text(errors="ignore"))
+    st = np.load(ks / "spike_times.npy").ravel().astype(np.int64)
+    clu = np.load(ks / "spike_clusters.npy").ravel()
+    tmpl = np.load(ks / "spike_templates.npy").ravel()
+    amps = np.load(ks / "amplitudes.npy").ravel()
+    winv_f = ks / "whitening_mat_inv.npy"
+    templates = np.load(ks / "templates.npy")
+    ptp = sq.unwhitened_peak_ptp(templates, np.load(winv_f) if winv_f.exists() else None)
+    tnorm = sq.template_norms(templates)
+    del templates
+    order = np.lexsort((st, clu))
+    c_sorted = clu[order]
+    out = []
+    for cid in rows.cluster_id.astype(int):
+        b, e = np.searchsorted(c_sorted, cid), np.searchsorted(c_sorted, cid, side="right")
+        idx = order[b:e]
+        d = us.amplitude_drift(st[idx] / SAMPLE_RATE,
+                               sq.spike_amplitudes_uv(amps[idx], tmpl[idx], ptp, uvpb, tnorm))
+        out.append({"animal": animal, "recording": rec, "cluster_id": int(cid),
+                    "amp_drift_pct": d["range_pct"], "amp_drift_log2": d["log2_last_first"],
+                    "amp_drift_n_windows": d["n_windows"]})
+    return pd.DataFrame(out)
 
 
 def pick(cand: pd.DataFrame, col: str) -> dict:
@@ -260,15 +302,39 @@ def main(argv=None) -> int:
         print(f"[{k + 1}/{len(groups)}] {animal} {rec}: {len(df)} clusters, median L-ratio "
               f"{df.l_ratio.median():.3g}, median amp {df.amp_median_uv.median():.0f} µV ({how})", flush=True)
     m = pd.concat(frames, ignore_index=True)
+    DRIFT_CACHE.mkdir(parents=True, exist_ok=True)
+    drifts = []
+    for k, ((animal, rec), rows) in enumerate(groups):
+        f = DRIFT_CACHE / f"{animal}_{rec}.pkl"
+        t0 = time.time()
+        if f.exists():
+            dd = pd.read_pickle(f)
+        else:
+            try:
+                dd = drift_recording(animal, rec, rows)
+            except Exception as exc:                          # noqa: BLE001 - report and continue
+                failed.append((animal, rec, f"drift: {exc!r}"))
+                print(f"[drift {k + 1}/{len(groups)}] {animal} {rec}: FAILED {exc!r}", flush=True)
+                continue
+            dd.to_pickle(f)
+            print(f"[drift {k + 1}/{len(groups)}] {animal} {rec}: median drift "
+                  f"{dd.amp_drift_pct.median():.1f} % ({time.time() - t0:.0f} s)", flush=True)
+        drifts.append(dd)
+    m = m.merge(pd.concat(drifts, ignore_index=True), on=["animal", "recording", "cluster_id"], how="left")
     full = t.merge(m, on=["animal", "recording", "cluster_id"], how="left")
+    full["amp_drift_pct_raw"] = full.amp_drift_pct
+    short = full.amp_drift_n_windows.fillna(0) < MIN_DRIFT_WINDOWS
+    full.loc[short, "amp_drift_pct"] = np.nan
     cand = full[full.quality & (full.n_spikes >= MIN_EXAMPLE_SPIKES)]
     examples = {"amplitude": pick_amplitude(cand, full[full.quality].amp_median_uv),
-                "isi": pick(cand, "hill_fp")}
+                "isi": pick(cand, "hill_fp"), "drift": pick(cand, "amp_drift_pct")}
     payload = {sec: {rank: example_payload(r) for rank, r in ex.items()} for sec, ex in examples.items()}
     out = {"table": full, "examples": payload, "failed": failed,
            "settings": {"frac": FRAC, "n_chunks": N_CHUNKS, "l_ratio_n_pcs": sq.L_RATIO_N_PCS,
                         "l_ratio_n_chan": sq.L_RATIO_N_CHAN, "l_ratio_df": sq.L_RATIO_N_PCS * sq.L_RATIO_N_CHAN,
                         "tau_r_s": sq.TAU_R, "min_example_spikes": MIN_EXAMPLE_SPIKES,
+                        "min_drift_windows": MIN_DRIFT_WINDOWS,
+                        "n_quality_drift_excluded": int((full.quality & short).sum()),
                         "n_accepted_fp_undefined": int((full.quality & full.hill_undefined.fillna(False).astype(bool)).sum())}}
     with open(OUT, "wb") as fh:
         pickle.dump(out, fh)
@@ -276,7 +342,8 @@ def main(argv=None) -> int:
         for rank, e in ex.items():
             mtr = e["metrics"]
             print(f"{sec:9s} {rank:5s}: {e['animal']} {e['recording']} unit {e['cluster_id']}, "
-                  f"cutoff {mtr['amp_cutoff']:.3f}, fp {mtr['hill_fp']:.4f}, L {mtr['l_ratio']:.3g}")
+                  f"cutoff {mtr['amp_cutoff']:.3f}, fp {mtr['hill_fp']:.4f}, L {mtr['l_ratio']:.3g}, "
+                  f"drift {mtr['amp_drift_pct']:.1f} %")
     print(f"wrote {OUT.relative_to(REPO)}; {len(failed)} failed", flush=True)
     return 0
 

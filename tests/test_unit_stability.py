@@ -202,3 +202,16 @@ def test_batch_times_clip_last_partial_batch(tmp_path):
     assert len(t) == 11
     assert t[0] == pytest.approx((30000 + 123_456) / 30000.0)
     assert t[-1] == pytest.approx(counts[-1] / 30000.0)            # clipped to the last sample
+
+
+def test_amplitude_drift_stationary_vs_fading():
+    rng = np.random.default_rng(7)
+    t = np.sort(rng.uniform(0, 3 * 3600, 60000))
+    steady = rng.normal(150, 20, len(t))
+    fading = 150 * (1 - 0.4 * t / t[-1]) + rng.normal(0, 20, len(t))
+    s = us.amplitude_drift(t, steady)
+    f = us.amplitude_drift(t, fading)
+    assert s["range_pct"] < 10
+    assert f["range_pct"] > 30
+    assert f["log2_last_first"] < -0.5
+    assert np.isnan(us.amplitude_drift(t[:150], steady[:150])["range_pct"])

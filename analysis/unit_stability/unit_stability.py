@@ -426,13 +426,15 @@ def valid_spike_mask(raw_spike_times: np.ndarray) -> np.ndarray:
 
 
 def load_per_spike(ks_folder: Path, cluster_ids: Iterable[int],
-                   with_positions: bool = True) -> Dict[int, Dict[str, np.ndarray]]:
+                   with_positions: bool = True,
+                   with_templates: bool = False) -> Dict[int, Dict[str, np.ndarray]]:
     """Per-spike time (s, ephys clock), amplitude and y-position for ``cluster_ids``.
 
     Spike times go through exactly the loader's path: template-centre shift,
     drop of negative indices, then ``_sample_counts_at`` onto the day's
     absolute sample clock. The result for a cluster therefore matches
     ``spike_times_by_cell`` of ``load_kilosort_data`` spike for spike.
+    ``with_templates`` adds each spike's Kilosort template (key ``'template'``).
     """
     from ingestion._conventions import SAMPLE_RATE, SPIKE_TEMPLATE_OFFSET
     from ingestion.kilosort_data_import import _sample_counts_at
@@ -446,20 +448,25 @@ def load_per_spike(ks_folder: Path, cluster_ids: Iterable[int],
     pos = None
     if with_positions and (ks_folder / "spike_positions.npy").exists():
         pos = np.load(ks_folder / "spike_positions.npy", mmap_mode="r")[valid, 1].astype(float)
+    tmpl = np.load(ks_folder / "spike_templates.npy").ravel()[valid] if with_templates else None
     ids = np.asarray(list(cluster_ids))
     keep = np.isin(clu, ids)
     sec = _sample_counts_at(ks_folder, st[keep]).astype(float) / SAMPLE_RATE
     clu_k, amp_k = clu[keep], amps[keep]
     pos_k = None if pos is None else pos[keep]
+    tmpl_k = None if tmpl is None else tmpl[keep]
     order = np.lexsort((sec, clu_k))
     sec, clu_k, amp_k = sec[order], clu_k[order], amp_k[order]
     pos_k = None if pos_k is None else pos_k[order]
+    tmpl_k = None if tmpl_k is None else tmpl_k[order]
     bounds = np.searchsorted(clu_k, ids)
     ends = np.searchsorted(clu_k, ids, side="right")
     out: Dict[int, Dict[str, np.ndarray]] = {}
     for cid, b, e in zip(ids, bounds, ends):
         out[int(cid)] = {"t": sec[b:e], "amp": amp_k[b:e],
                          "y": None if pos_k is None else pos_k[b:e]}
+        if tmpl_k is not None:
+            out[int(cid)]["template"] = tmpl_k[b:e]
     return out
 
 

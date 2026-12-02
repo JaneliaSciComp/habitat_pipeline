@@ -8,6 +8,9 @@ unless ``--refresh`` is given.
 
   ladder   e  per-cell identity decoding under stricter folds and nulls
   time     f  population decoding around encounter onset
+  grouptime   the same test for own v other housing group (Figure 3 version 2, panel f)
+  timefree    both time courses with shuffled folds and a free label shuffle (Figure 3
+              version 3, panels c and f); not a control for time in session
   days     g  FERAL reciprocal-EC identity score per animal-recording (exploratory days only;
               the held-out days are refused by ``assert_not_held_out``)
   sources  h  hand-scored vs FERAL vs tracking-proximity events on the merge day
@@ -15,6 +18,7 @@ unless ``--refresh`` is given.
   depth    i  depth on the probe of the identity cells
 
     python scripts/paper/run_controls.py ladder time
+    python scripts/paper/run_controls.py grouptime
     python scripts/paper/run_controls.py days --jobs 8
 """
 
@@ -62,6 +66,7 @@ HAS_TRACKING = {"rat631", "rat630"}
 # extended on the record rather than re-declared.
 TIME_EXTRA = [("rat4678", "20260929", "config/cohort9_paths.json"),
               ("rat5675", "20260929", "config/cohort9_paths.json")]
+MIN_EVENTS_GROUP = 10          # per class (own / other group), fixed before the grouptime stage ran
 
 
 # --------------------------------------------------------------------------
@@ -95,14 +100,24 @@ def _notebook():
     return LabNotebook()
 
 
-def _declare(name: str, keys: list[str], notes: str | None = None) -> int:
+def _declare(name: str, keys: list[str], notes: str | None = None,
+             declared_by: str = DECLARED_BY) -> int:
     """Declare a family once; return its id. Re-running finds the same family."""
     nb = _notebook()
     fam = nb.get_or_create_test_family(name, notes=notes)
     if nb.family_denominator(fam.id)["n_declared"] == 0:
-        nb.declare_family_tests(fam.id, keys, declared_by=DECLARED_BY)
+        nb.declare_family_tests(fam.id, keys, declared_by=declared_by)
         print(f"declared family {fam.id} '{name}': {len(keys)} tests", flush=True)
     return fam.id
+
+
+def _save_family(name: str, family_id: int) -> None:
+    """Cache the family's BH q-values at the declared denominator, for the figure scripts."""
+    fdr = _notebook().family_fdr(family_id)
+    _save(name, {"family_id": family_id, "n_tests_for_correction": fdr["n_tests_for_correction"],
+                 "alpha": fdr["alpha"], "per_test": fdr["per_test"]})
+    print(f"{name}: m = {fdr['n_tests_for_correction']}; " + ", ".join(
+        f"{k.split('|')[0]} q {v['q_value']:.4f}" for k, v in fdr["per_test"].items()), flush=True)
 
 
 def _log(family_id: int, key: str, animal: str, session: str, params: dict, summary: dict,
@@ -306,6 +321,222 @@ def stage_time(refresh: bool) -> None:
         _save(name, res)
         print(f"{name}: peak {res['observed'][best]:.3f} at {T_CENTERS[best]} s, "
               f"min corrected p {p:.4f} ({time.time() - t0:.0f} s)", flush=True)
+    _save_family("family_time", fam)
+
+
+# --------------------------------------------------------------------------
+# Figure 3 version 2, panel f: time course of housing-group decoding
+# --------------------------------------------------------------------------
+def stage_grouptime(refresh: bool) -> None:
+    """Population decoding of own v other housing group around encounter onset.
+
+    The time-course test of ``stage_time`` with the labels changed: every EC partner of the
+    recorded rat is pooled into its own housing group or the other one
+    (``plot_all_sessions_accuracy.GROUPS``, the labels of the per-cell group decode). Same
+    windows, 10 PCs, time-contiguous folds, 15-min block shuffle and max-statistic over
+    windows. One test per merge-day rat.
+    """
+    from analysis.event_decoding.plot_all_sessions_accuracy import GROUPS, OTHER, OWN
+    from analysis.identity_controls import identity_controls as ic
+    from analysis.identity_controls.run_identity_controls import load_identity_session
+    targets = LADDER + TIME_EXTRA
+    fam = _declare(
+        "paper fig 3 v2, panel f: time-resolved population decoding of housing group "
+        "(own v other)",
+        [f"{a}|{s}|group_time_resolved" for a, s, _ in targets],
+        notes="One test per merge-day rat: smallest max-statistic-corrected p over windows "
+              f"(centres {T_CENTERS[0]}..{T_CENTERS[-1]} s, width {WIN_S} s), 10 PCs, "
+              "time-contiguous folds, 15-min block label shuffle. Labels: own v other housing "
+              f"group, every EC partner pooled, at least {MIN_EVENTS_GROUP} encounters per class "
+              "(inclusion rule fixed before the run). Declared 2026-12-01 AFTER an undeclared "
+              "exploratory run of this exact test on rat631 20251216 had been seen (8 windows "
+              "with corrected p < .05, centres 0.25-2.0 s, smallest p .001; prompted by a "
+              "notebook plot of group decoding). The rat631 test is therefore a re-run of a "
+              "known result, not a prediction; the other four rats had not been run.",
+        declared_by="Misha Proskurin (requested 2026-12-01; entered by Claude)")
+    pad = (float(T_CENTERS[0] - WIN_S / 2), float(T_CENTERS[-1] + WIN_S / 2))
+    for animal, session, config in targets:
+        name = f"grouptime_{animal}_{session}"
+        key = f"{animal}|{session}|group_time_resolved"
+        if _load(name) is not None and not refresh:
+            print(f"{name}: cached", flush=True)
+            continue
+        s = load_identity_session(_aid(animal), session, config_path=config, behavior_type="EC",
+                                  max_opponents=None, min_events_per_class=1, time_window=pad)
+        if s["status"] != "success":
+            raise RuntimeError(f"{animal} {session}: {s.get('error')}")
+        groups = GROUPS["cohort9" if config else "cohort7"]
+        t, partner = np.asarray(s["event_times"]), np.asarray(s["labels"]).astype(str)
+        known = np.array([p in groups for p in partner], bool)
+        n_unknown = int((~known).sum())
+        t, partner = t[known], partner[known]
+        labels = np.where(np.array([groups[p] for p in partner]) == groups[animal], OWN, OTHER)
+        counts = {lab: int((labels == lab).sum()) for lab in (OWN, OTHER)}
+        composition = {lab: {str(p): int(n) for p, n in
+                             zip(*np.unique(partner[labels == lab], return_counts=True))}
+                       for lab in (OWN, OTHER)}
+        base = {"animal": animal, "session": session, "n_events": len(t), "class_counts": counts,
+                "composition": composition, "n_unknown_partner": n_unknown,
+                "n_cells": len(s["spike_times_list"])}
+        if min(counts.values()) < MIN_EVENTS_GROUP:
+            _notebook().abandon_family_test(
+                fam, key, outcome_dependent=False,
+                reason=f"fewer than {MIN_EVENTS_GROUP} encounters in one class {counts} "
+                       "(inclusion rule fixed before the run)")
+            _save(name, {**base, "status": "not_run"})
+            print(f"{name}: not run, {counts}", flush=True)
+            continue
+        t0 = time.time()
+        res = ic.time_resolved_population_test(
+            s["spike_times_list"], t, labels, ic.time_block_folds(t, N_SPLITS),
+            ic.block_label_permutations(labels, t, BLOCK_S, N_PERM, seed=SEED),
+            T_CENTERS, win_s=WIN_S, n_components=10)
+        res.update(base, status="success", event_times=t, labels=labels, partners=partner)
+        p = float(np.min(res["p_max"]))
+        best = int(np.argmax(res["observed"]))
+        sig = np.asarray(res["p_max"]) < 0.05
+        _log(fam, key, _aid(animal), session,
+             {"animal_id": _aid(animal), "session_id": session, "behavior_type": "EC",
+              "labels": "housing_group_own_v_other", "max_opponents": None,
+              "min_events_per_class": MIN_EVENTS_GROUP,
+              "t_centers": [float(x) for x in T_CENTERS], "win_s": WIN_S, "n_components": 10,
+              "n_splits": N_SPLITS, "block_s": BLOCK_S, "n_shuffles": N_PERM},
+             {"status": "success", "p_value": p, "min_p_max": p,
+              "peak_balanced_accuracy": float(res["observed"][best]),
+              "peak_time_s": float(T_CENTERS[best]), "n_events": len(t), "class_counts": counts,
+              "composition": composition, "n_unknown_partner": n_unknown,
+              "n_windows_p_max_lt_05": int(sig.sum())},
+             p, _fingerprint(s["dsm"]))
+        _save(name, res)
+        print(f"{name}: {counts}, peak {res['observed'][best]:.3f} at {T_CENTERS[best]} s "
+              f"(null mean {res['null_mean'][best]:.3f}), min corrected p {p:.4f}, "
+              f"{int(sig.sum())} windows p<.05 {T_CENTERS[sig].tolist()} "
+              f"({time.time() - t0:.0f} s)", flush=True)
+    _save_family("family_grouptime", fam)
+
+
+# --------------------------------------------------------------------------
+# Figure 3 version 3, panels c and f: the time courses under the published scheme
+# --------------------------------------------------------------------------
+def _own_other(s: dict, animal: str, config):
+    """Onsets and own/other housing-group labels of every EC partner (as ``stage_grouptime``)."""
+    from analysis.event_decoding.plot_all_sessions_accuracy import GROUPS, OTHER, OWN
+    groups = GROUPS["cohort9" if config else "cohort7"]
+    t, partner = np.asarray(s["event_times"]), np.asarray(s["labels"]).astype(str)
+    known = np.array([p in groups for p in partner], bool)
+    t, partner = t[known], partner[known]
+    labels = np.where(np.array([groups[p] for p in partner]) == groups[animal], OWN, OTHER)
+    return t, labels, {lab: int((labels == lab).sum()) for lab in (OWN, OTHER)}
+
+
+def stage_timefree(refresh: bool) -> None:
+    """Both time courses with shuffled stratified folds and a free label shuffle.
+
+    Misha's choice for Figure 3 version 3 (2026-12-01): the scheme of the notebook and of the
+    published per-cell decode (``StratifiedKFold(5, shuffle=True, random_state=42)``, labels
+    permuted freely), instead of time-contiguous folds and the 15-min block shuffle of
+    ``stage_time`` / ``stage_grouptime``. Everything else is unchanged: the same events,
+    windows, 10 PCs, balanced accuracy, 1,000 permutations and max-statistic over windows.
+
+    This scheme does not separate a partner or group signal from slow drift over the session:
+    encounters with one partner cluster in time, shuffled folds put neighbours in time on both
+    sides of the split, and a free shuffle destroys that clustering in the null.
+    """
+    from analysis.identity_controls import identity_controls as ic
+    from analysis.identity_controls.run_identity_controls import load_identity_session
+    targets = LADDER + TIME_EXTRA
+    who = "Misha Proskurin (requested 2026-12-01; entered by Claude)"
+    common = ("One test per merge-day rat: smallest max-statistic-corrected p over windows "
+              f"(centres {T_CENTERS[0]}..{T_CENTERS[-1]} s, width {WIN_S} s), 10 PCs, shuffled "
+              "stratified folds (random_state=42), free label shuffle. Requested for Figure 3 "
+              "version 3 in place of the contiguous-fold / block-shuffle tests. Declared AFTER "
+              "an undeclared exploratory run of this exact test on rat631 20251216 had been "
+              "seen ({seen}), and after the controlled tests on all five rats were known. The "
+              "scheme does not control for time in session.")
+    sets = {
+        "partner": dict(
+            stem="time_free", suffix="time_resolved_free", family="family_time_free",
+            fam=_declare("paper fig 3 v3, panel c: time-resolved population partner decoding, "
+                         "shuffled folds + free shuffle",
+                         [f"{a}|{s}|time_resolved_free" for a, s, _ in targets],
+                         notes=common.format(seen="28 of 29 windows with corrected p < .05, "
+                                                  "including every window before -1 s")
+                         + " Controlled counterpart: the panel-f family of figure v2 "
+                           "(time-resolved population identity decoding).",
+                         declared_by=who)),
+        "group": dict(
+            stem="grouptime_free", suffix="group_time_resolved_free",
+            family="family_grouptime_free",
+            fam=_declare("paper fig 3 v3, panel f: time-resolved population decoding of housing "
+                         "group (own v other), shuffled folds + free shuffle",
+                         [f"{a}|{s}|group_time_resolved_free" for a, s, _ in targets],
+                         notes=common.format(seen="24 of 29 windows with corrected p < .05")
+                         + f" Own v other housing group, every EC partner pooled, at least "
+                           f"{MIN_EVENTS_GROUP} encounters per class. Controlled counterpart: "
+                           "the fig 3 v2 panel-f family.",
+                         declared_by=who)),
+    }
+    pad = (float(T_CENTERS[0] - WIN_S / 2), float(T_CENTERS[-1] + WIN_S / 2))
+    for animal, session, config in targets:
+        for kind, cfg in sets.items():
+            name = f"{cfg['stem']}_{animal}_{session}"
+            key = f"{animal}|{session}|{cfg['suffix']}"
+            if _load(name) is not None and not refresh:
+                print(f"{name}: cached", flush=True)
+                continue
+            partner = kind == "partner"
+            s = load_identity_session(_aid(animal), session, config_path=config,
+                                      behavior_type="EC", time_window=pad,
+                                      max_opponents=2 if partner else None,
+                                      **({} if partner else {"min_events_per_class": 1}))
+            if s["status"] != "success":
+                raise RuntimeError(f"{animal} {session}: {s.get('error')}")
+            if partner:
+                t, labels = np.asarray(s["event_times"]), np.asarray(s["labels"])
+                counts = s["class_counts"]
+            else:
+                t, labels, counts = _own_other(s, animal, config)
+                if min(counts.values()) < MIN_EVENTS_GROUP:
+                    _notebook().abandon_family_test(
+                        cfg["fam"], key, outcome_dependent=False,
+                        reason=f"fewer than {MIN_EVENTS_GROUP} encounters in one class {counts} "
+                               "(inclusion rule fixed before the run)")
+                    _save(name, {"animal": animal, "session": session, "status": "not_run",
+                                 "class_counts": counts})
+                    print(f"{name}: not run, {counts}", flush=True)
+                    continue
+            t0 = time.time()
+            res = ic.time_resolved_population_test(
+                s["spike_times_list"], t, labels, _shuffled_folds(labels),
+                ic.free_label_permutations(labels, N_PERM, seed=SEED),
+                T_CENTERS, win_s=WIN_S, n_components=10)
+            res.update(animal=animal, session=session, n_events=len(t), class_counts=counts,
+                       n_cells=len(s["spike_times_list"]), status="success",
+                       folds="StratifiedKFold(shuffle=True, random_state=42)", null="free")
+            p = float(np.min(res["p_max"]))
+            best = int(np.argmax(res["observed"]))
+            sig = np.asarray(res["p_max"]) < 0.05
+            pre = T_CENTERS <= -1.0
+            _log(cfg["fam"], key, _aid(animal), session,
+                 {"animal_id": _aid(animal), "session_id": session, "behavior_type": "EC",
+                  "labels": "top2_partners" if partner else "housing_group_own_v_other",
+                  "max_opponents": 2 if partner else None,
+                  "t_centers": [float(x) for x in T_CENTERS], "win_s": WIN_S, "n_components": 10,
+                  "n_splits": N_SPLITS, "folds": "stratified_shuffled_rs42", "null": "free",
+                  "n_shuffles": N_PERM},
+                 {"status": "success", "p_value": p, "min_p_max": p,
+                  "peak_balanced_accuracy": float(res["observed"][best]),
+                  "peak_time_s": float(T_CENTERS[best]), "n_events": len(t),
+                  "class_counts": counts, "n_windows_p_max_lt_05": int(sig.sum()),
+                  "n_windows_p_max_lt_05_before_minus_1s": int(sig[pre].sum())},
+                 p, _fingerprint(s["dsm"]))
+            _save(name, res)
+            print(f"{name}: {counts}, peak {res['observed'][best]:.3f} at {T_CENTERS[best]} s, "
+                  f"min corrected p {p:.4f}, {int(sig.sum())} windows p<.05 "
+                  f"({int(sig[pre].sum())} of {int(pre.sum())} before -1 s) "
+                  f"({time.time() - t0:.0f} s)", flush=True)
+    for cfg in sets.values():
+        _save_family(cfg["family"], cfg["fam"])
 
 
 # --------------------------------------------------------------------------
@@ -585,7 +816,7 @@ def stage_depth(refresh: bool) -> None:
 
 
 # --------------------------------------------------------------------------
-STAGES = ["ladder", "time", "days", "sources", "power", "depth"]
+STAGES = ["ladder", "time", "grouptime", "timefree", "days", "sources", "power", "depth"]
 
 
 def main(argv=None) -> int:
@@ -600,6 +831,10 @@ def main(argv=None) -> int:
             stage_ladder(args.refresh)
         elif st == "time":
             stage_time(args.refresh)
+        elif st == "grouptime":
+            stage_grouptime(args.refresh)
+        elif st == "timefree":
+            stage_timefree(args.refresh)
         elif st == "days":
             stage_days(args.refresh, args.jobs)
         elif st == "sources":

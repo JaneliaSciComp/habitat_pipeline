@@ -13,21 +13,32 @@ and 5675 (cohort 9, 20260929).
   d  spatial control, rats 631 and 630               results/paper/data/controls/ladder_*.pkl
   e  per-cell housing-group decoding, every rat      .gui_cache/all_sessions_accuracy (copied to
                                                      results/paper/data/fig3v2_group_cells.pkl)
-  f  partner against group decoding, cell by cell    b and e
+  f  population group decoding around onset          results/paper/data/controls/grouptime_*.pkl
+  g  partner against group decoding, cell by cell    b and e
+
+Panel f was added on 2026-12-01 (Misha), which moved the cell-by-cell comparison from f to g
+and narrowed panel e (its fraction-significant axis is gone; the counts are in the titles).
 
 What the legend has to say, because the panels do not:
 
-* Panels a, b, e and f use the published scheme (shuffled folds, free label
+* Panels a, b, e and g use the published scheme (shuffled folds, free label
   shuffle). The cohort-7 partner result does not survive time-in-session
-  controls (``run_controls.py``), and the group labels have had no such control.
-* Panel c is the controlled test (contiguous folds, 15-min block shuffle); rats
-  4678 and 5675 were added to its family on 2026-12-01, after the first three
-  results were known.
+  controls (``run_controls.py``).
+* Panels c and f are the controlled tests (contiguous folds, 15-min block shuffle).
+  A window is marked when it passes the max-statistic correction across windows
+  and its rat passes Benjamini-Hochberg across the five rats of the declared
+  family. Rats 4678 and 5675 were added to panel c's family on 2026-12-01, after
+  the first three results were known. Panel f's family was declared after an
+  exploratory run of the same test on rat 631 had been seen, so its rat 631
+  result is not a prediction. In panel f rat 5675 has one window (0.5 s) that
+  passes within the rat (p = .037) and is not marked (q = .09 across rats).
+* Panel f pools every partner; it has no position control, and about two thirds
+  of rat 631's own-group encounters are with its two most frequent partners.
 * Panel d covers cohort 7 only: cohort 9 has no tracking.
 * Panel a's cells are chosen for illustration (see ``EXAMPLES``).
 
-    python scripts/paper/fig34_data.py            # once, reads the share
-    python scripts/paper/run_controls.py time     # once, reads the share
+    python scripts/paper/fig34_data.py                   # once, reads the share
+    python scripts/paper/run_controls.py time grouptime  # once, reads the share
     python scripts/paper/make_figure3_v2.py
 """
 
@@ -115,15 +126,29 @@ def panel_a(fig, spec) -> None:
 # --------------------------------------------------------------------------
 # c  population decoding around encounter onset
 # --------------------------------------------------------------------------
-def panel_c(fig, spec) -> None:
+def _time_course(fig, spec, stem: str, family: str, suffix: str, classes, ylabel: str):
+    """Five axes of observed balanced accuracy against the block-shuffle null.
+
+    A window is marked when its max-statistic-corrected p is below .05 and the rat's
+    smallest corrected p passes Benjamini-Hochberg across the declared family (q-values
+    cached from the lab notebook by ``run_controls.py``). Returns the windows marked, the
+    windows passing within the rat, and each rat's q.
+    """
     gs = spec.subgridspec(1, len(TARGETS), wspace=0.16)
-    n_sig, axes = {}, []
+    fam = _ctrl(family)
+    _expect(f"{family}: tests in the declared family", fam["n_tests_for_correction"],
+            len(TARGETS))
+    n_sig, n_within, q, axes = {}, {}, {}, []
     for k, (animal, session, _) in enumerate(TARGETS):
-        r = _ctrl(f"time_{animal}_{session}")
+        r = _ctrl(f"{stem}_{animal}_{session}")
+        test = fam["per_test"][f"{animal}|{session}|{suffix}"]
+        q[animal] = round(test["q_value"], 3)
         t = np.asarray(r["t_centers"], float)
         obs, mean = np.asarray(r["observed"], float), np.asarray(r["null_mean"], float)
         lo, hi = np.asarray(r["null_ci"], float)
-        sig = np.asarray(r["p_max"], float) < 0.05
+        within = np.asarray(r["p_max"], float) < 0.05
+        n_within[animal] = int(within.sum())
+        sig = within & bool(test["significant"])
         n_sig[animal] = int(sig.sum())
         ax = fig.add_subplot(gs[k], sharey=axes[0] if axes else None)
         axes.append(ax)
@@ -136,18 +161,35 @@ def panel_c(fig, spec) -> None:
         ax.axvline(0, color=GREY, lw=0.5, ls=DASH)
         ax.set_xlim(-3.2, 4.2)
         ax.set_xticks([-2, 0, 2, 4])
-        cc = sorted(r["class_counts"].values(), reverse=True)
-        _title(ax, f"{_short(animal)} · {cc[0]} v {cc[1]}")
+        cc = (sorted(r["class_counts"].values(), reverse=True) if classes is None
+              else [r["class_counts"][c] for c in classes])
+        if classes is None:
+            _title(ax, f"{_short(animal)} · {cc[0]} v {cc[1]}")
+        else:                                  # narrower axes: the counts go inside
+            _title(ax, _short(animal))
+            ax.text(0.5, 0.02, f"{cc[0]} v {cc[1]}", transform=ax.transAxes, ha="center",
+                    va="bottom", fontsize=SMALL_PT, zorder=5,
+                    bbox=dict(facecolor="white", edgecolor="none", pad=0.6))
         if k:
             ax.tick_params(labelleft=False)
         else:
-            ax.set_ylabel("Decoding (% bal. acc.)")
+            ax.set_ylabel(ylabel)
         if k == 2:
             ax.set_xlabel("Time from encounter onset (s)")
     axes[0].set_ylim(20, 100)
     axes[0].set_yticks([25, 50, 75, 100])
-    _expect("windows passing the corrected test", n_sig,
+    return n_sig, n_within, q
+
+
+def panel_c(fig, spec) -> None:
+    n_sig, n_within, q = _time_course(fig, spec, "time", "family_time", "time_resolved", None,
+                                      "Decoding (% bal. acc.)")
+    _expect("partner time course: windows marked", n_sig,
             {"rat631": 0, "rat630": 0, "rat4679": 15, "rat4678": 0, "rat5675": 0})
+    _expect("partner time course: windows passing within the rat", n_within, n_sig)
+    _expect("partner time course: q across the five rats", q,
+            {"rat631": 0.714, "rat630": 0.142, "rat4679": 0.005, "rat4678": 0.142,
+             "rat5675": 0.142})
     box = spec.get_position(fig)
     h_in = fig.get_size_inches()[1]
     handles = [Line2D([], [], color=BLACK, lw=0.9, label="observed"),
@@ -162,7 +204,8 @@ def panel_c(fig, spec) -> None:
 # --------------------------------------------------------------------------
 # d  spatial control (cohort 7: the only rats with tracking)
 # --------------------------------------------------------------------------
-def panel_d(fig, spec) -> None:
+def panel_d(fig, spec, open_unmatched: bool = False) -> None:
+    """``open_unmatched`` (version 3): encounters outside the matched set drawn as open circles."""
     gs = spec.subgridspec(1, 2, width_ratios=[1.0, 1.75], wspace=0.06)
     maps = gs[0].subgridspec(2, 1, hspace=0.55)
     ax = fig.add_subplot(gs[1].subgridspec(1, 2, width_ratios=[0.95, 1.0], wspace=0.0)[1])
@@ -175,8 +218,17 @@ def panel_d(fig, spec) -> None:
         names, counts = np.unique(lab, return_counts=True)
         names = names[np.argsort(-counts, kind="stable")]
         am = fig.add_subplot(maps[k])
+        matched = np.zeros(len(lab), bool)
+        matched[np.asarray(lad["match"]["index"], int)] = True
+        _expect(f"{animal}: matched encounters are two per pair", int(matched.sum()),
+                2 * int(lad["match"]["n_pairs"]))
         for p, color in zip(names, (FIRST, SECOND)):
             sel = (lab == p) & np.isfinite(x) & np.isfinite(y)
+            if open_unmatched:
+                left_out = sel & ~matched
+                am.scatter(x[left_out], y[left_out], s=3.2, facecolor="none", edgecolor=color,
+                           lw=0.35)
+                sel = sel & matched
             am.scatter(x[sel], y[sel], s=3, color=color, lw=0, alpha=0.85)
         am.set_xlim(0, APT_FRAME[0])                  # both maps on the whole video frame
         am.set_ylim(APT_FRAME[1], 0)
@@ -192,7 +244,8 @@ def panel_d(fig, spec) -> None:
                         xytext=(27 + 25 * i, 3.2), textcoords="offset points", color=color,
                         fontsize=SMALL_PT, va="bottom", ha="left", fontweight="bold")
         if k == 1:
-            am.set_xlabel("Position at onset", labelpad=2)
+            am.set_xlabel("Position at onset\n(open: not matched)" if open_unmatched
+                          else "Position at onset", labelpad=2)
 
         # score minus its own null mean: cells on all encounters, cells on encounters matched
         # for position and speed, and position and speed with no cells at all
@@ -283,52 +336,61 @@ def group_cells() -> dict:
 
 def panel_e(fig, spec) -> None:
     grp = group_cells()
-    gs = spec.subgridspec(1, 6, wspace=0.55)
-    bins = np.arange(0.2, 0.9001, 0.025)
-    stats = []
+    gs = spec.subgridspec(1, len(TARGETS), wspace=0.5)
+    bins = np.arange(0.3, 0.8001, 0.025)
     for k, (animal, _, cohort) in enumerate(TARGETS):
         g = grp[animal]
         bal, sig = g["balanced_accuracy"], g["significant"]
         _expect(f"{animal} group-significant cells / cells tested",
                 (int(sig.sum()), int(sig.size)), GROUP_SIG[animal])
+        _expect(f"{animal} group accuracies inside the plotted range",
+                bool(bal.min() >= 0.3 and bal.max() <= 0.8), True)
         ax = fig.add_subplot(gs[k])
         _open(ax)
-        ax.hist([bal[sig], bal[~sig]], bins=bins, stacked=True, color=[SIG, NULL])
+        n, _, _ = ax.hist([bal[sig], bal[~sig]], bins=bins, stacked=True, color=[SIG, NULL])
         ax.axvline(0.5, color=BLACK, lw=0.5, ls=DASH)
-        ax.set_xlim(0.2, 0.9)
-        ax.set_xticks([0.3, 0.5, 0.7, 0.9])
+        ax.set_xlim(0.3, 0.8)
+        ax.set_xticks([0.3, 0.5, 0.7])
+        ax.set_ylim(0, 1.42 * float(np.max(n)))           # room for the encounter counts
         _title(ax, f"{_short(animal)} · {cohort}\n{int(sig.sum())}/{sig.size} cells")
         cc = g["class_counts"]
-        ax.text(0.99, 0.98, f"own {cc['own group']}\nother {cc['other group']}",
+        ax.text(1.0, 0.99, f"own {cc['own group']}\nother {cc['other group']}",
                 transform=ax.transAxes, ha="right", va="top", fontsize=SMALL_PT, linespacing=1.1)
         if k == 0:
             ax.set_ylabel("Cells")
         if k == 2:
             ax.set_xlabel("Balanced accuracy, own v other housing group")
-        stats.append((animal, int(sig.sum()), int(sig.size)))
-    ax = fig.add_subplot(gs[5])
-    _open(ax)
-    for i, (animal, k_sig, n) in enumerate(stats):
-        lo, hi = _wilson(k_sig, n)
-        ax.plot([100 * lo, 100 * hi], [i, i], color=SIG if k_sig else NULL, lw=1.0)
-        ax.scatter(100 * k_sig / n, i, s=10, color=SIG if k_sig else "white",
-                   edgecolor=SIG if k_sig else GREY, lw=0.6, zorder=3)
-    ax.set_yticks(range(len(stats)), [_short(s[0]) for s in stats], fontsize=SMALL_PT + 0.5)
-    ax.set_ylim(len(stats) - 0.5, -0.5)
-    ax.set_xlim(-0.8, 22)
-    ax.set_xlabel("Cells (%, 95% CI)")
-    _title(ax, "Fraction\nsignificant")
 
 
 # --------------------------------------------------------------------------
-# f  partner against group decoding, cell by cell
+# f  population decoding of housing group around encounter onset
+# --------------------------------------------------------------------------
+def panel_f(fig, spec) -> None:
+    n_sig, n_within, q = _time_course(fig, spec, "grouptime", "family_grouptime",
+                                      "group_time_resolved", ("own group", "other group"),
+                                      "Decoding (% bal. acc.)")
+    _expect("group time course: windows marked", n_sig,
+            {"rat631": 8, "rat630": 0, "rat4679": 0, "rat4678": 0, "rat5675": 0})
+    _expect("group time course: windows passing within the rat", n_within,
+            {"rat631": 8, "rat630": 0, "rat4679": 0, "rat4678": 0, "rat5675": 1})
+    _expect("group time course: q across the five rats", q,
+            {"rat631": 0.005, "rat630": 0.123, "rat4679": 0.323, "rat4678": 0.923,
+             "rat5675": 0.092})
+    box = spec.get_position(fig)
+    fig.text(box.x0, box.y1 + sp.mm_to_in(4.2) / fig.get_size_inches()[1],
+             "encounters: own v other group", ha="left", va="bottom",
+             fontsize=SMALL_PT, color="#555555")
+
+
+# --------------------------------------------------------------------------
+# g  partner against group decoding, cell by cell
 # --------------------------------------------------------------------------
 BOTH = "#000000"
 RELATION = {("own", "own"): "partners: own group", ("other", "other"): "partners: other group",
             ("other", "own"): "partners: one of each"}
 
 
-def panel_f(fig, spec) -> None:
+def panel_g(fig, spec) -> None:
     from scipy.stats import hypergeom
     grp = group_cells()
     fdr = refined_fdr()
@@ -399,7 +461,7 @@ def panel_f(fig, spec) -> None:
 
 
 PANELS = {"a": panel_a, "b": panel_partner_cells, "c": panel_c, "d": panel_d, "e": panel_e,
-          "f": panel_f}
+          "f": panel_f, "g": panel_g}
 
 
 def build() -> plt.Figure:
@@ -407,13 +469,15 @@ def build() -> plt.Figure:
     plt.rcParams["figure.constrained_layout.use"] = False        # manual grid, as in version 2
     fig = plt.figure(figsize=figsize, layout="none")
     # rows in millimetres: panel, spacer, panel, ...
-    rows = [28.5, 15.5, 15.0, 15.0, 23.0, 11.5, 15.0, 11.5, 18.0]
+    rows = [25.5, 15.5, 15.0, 15.0, 22.0, 11.5, 20.0, 11.5, 17.0]
     top_mm, bottom_mm = 8.0, 9.0
     assert abs(sum(rows) + top_mm + bottom_mm - FIG_H_MM) < 0.01, sum(rows) + top_mm + bottom_mm
     outer = fig.add_gridspec(len(rows), 1, height_ratios=rows, hspace=0.0, left=0.06, right=0.985,
                              top=1 - top_mm / FIG_H_MM, bottom=bottom_mm / FIG_H_MM)
     r4 = outer[4].subgridspec(1, 2, width_ratios=[1.3, 1.0], wspace=0.13)
-    specs = {"a": outer[0], "b": outer[2], "c": r4[0], "d": r4[1], "e": outer[6], "f": outer[8]}
+    r6 = outer[6].subgridspec(1, 2, width_ratios=[1.3, 1.0], wspace=0.16)
+    specs = {"a": outer[0], "b": outer[2], "c": r4[0], "d": r4[1], "e": r6[0], "f": r6[1],
+             "g": outer[8]}
     for letter, spec in specs.items():
         _letter(fig, spec, letter, dy_mm=4.5)
         PANELS[letter](fig, spec)

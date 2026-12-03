@@ -4,12 +4,21 @@ Kilosort probe motion, and per-spike amplitude/position on the merge day.
 Stages (each caches per recording under ``results/unit_stability/cache/`` and
 resumes; delete a cache file to recompute it):
 
-``spikes``    every loadable cohort-7 animal-recording in the session index
+``spikes``    every loadable animal-recording of ``--cohort`` (default cohort7).
+              Cohort 7: the session index
               (``.gui_cache/session_browser/index_cohort7.pkl``, the same list
-              ``scripts/paper/quality_metrics.py`` uses). Spike times only, plus
-              ``ops.npy`` for the drift trace. **Includes the held-out days
-              (Dec 12, 15, 19, 22) for QA only** (Misha, 2026-12-02): no event
-              labels are read for any recording in this stage.
+              ``scripts/paper/quality_metrics.py`` uses). Cohort 9 (added
+              2026-12-03): no session index, so every animal-recording with
+              ``spike_times.npy`` and a ``*.timestamps.dat`` beside
+              ``kilosort4/``, the rule ``quality_metrics.py --cohort cohort9``
+              uses. Spike times only, plus ``ops.npy`` for the drift trace.
+              Per cell this includes the raw and drift-detrended Fano factor at
+              0.5, 10 and 60 s (``ff_raw_<b>`` / ``ff_detr_<b>``, see
+              ``unit_stability.detrended_fano``). **Includes the cohort-7
+              held-out days (Dec 12, 15, 19, 22) for QA only** (Misha,
+              2026-12-02): no event labels are read for any recording in this
+              stage. Cohort 9 has no reservations. Writes
+              ``stability_spikes_<cohort>.pkl``.
 ``deep``      the five merge-day recordings (rat631/rat630 on 20251216,
               rat4678/rat4679/rat5675 on 20260929): per-spike ``amplitudes.npy``
               and ``spike_positions.npy`` for the quality cells.
@@ -22,7 +31,7 @@ resumes; delete a cache file to recompute it):
 Not logged to the lab notebook: like ``quality_metrics.py`` this is unit QA,
 not a hypothesis test.
 
-    python -m analysis.unit_stability.run_unit_stability --stage spikes
+    python -m analysis.unit_stability.run_unit_stability --stage spikes [--cohort cohort9]
     python -m analysis.unit_stability.run_unit_stability --stage deep [--animal 631 --session 20251216]
     python -m analysis.unit_stability.run_unit_stability --stage confound
 """
@@ -48,11 +57,14 @@ HELD_OUT_DAYS = ("20251212", "20251215", "20251219", "20251222")   # reserved 20
 MERGE_DAY = [("rat631", "20251216"), ("rat630", "20251216"),
              ("rat4678", "20260929"), ("rat4679", "20260929"), ("rat5675", "20260929")]
 CONFOUND_RATS = [("rat631", "20251216"), ("rat630", "20251216")]
+COHORT_CONFIGS = {"cohort7": None, "cohort9": "config/cohort9_paths.json"}
 LADDER = REPO_ROOT / "results" / "paper" / "data" / "controls" / "ladder_{animal}_{session}.pkl"
 DSHIFT_DECIMATE = 10                                # keep every 10th 2-s batch (20 s) for plots
 
 logger = logging.getLogger(__name__)
 
+# A cached spikes pkl without these columns predates them and is recomputed.
+REQUIRED_COLUMNS = tuple(f"ff_{k}_{b:g}" for b in us.FANO_WINDOWS for k in ("raw", "detr"))
 SCALARS = ("rho", "rho_p", "log2_half", "log2_maxmin", "slow_cv", "disp_chi2", "disp_p",
            "first_frac", "last_frac", "max_gap_s", "dropout_frac")
 
@@ -60,6 +72,20 @@ SCALARS = ("rho", "rho_p", "log2_half", "log2_maxmin", "slow_cv", "disp_chi2", "
 # ---------------------------------------------------------------------------
 # Loading
 # ---------------------------------------------------------------------------
+
+def cohort_recordings(cohort: str = "cohort7") -> List[Tuple[str, str]]:
+    """(animal, recording) pairs that load: the session index for cohort 7, files otherwise."""
+    if cohort == "cohort7":
+        return cohort7_recordings()
+    from ingestion.data_paths import get_animals_and_sessions
+    df = get_animals_and_sessions(config_path=str(REPO_ROOT / COHORT_CONFIGS[cohort]))
+    out = []
+    for _, r in df.iterrows():
+        ks = Path(r.kilosort_path)
+        if (ks / "spike_times.npy").exists() and any(ks.parent.glob("*.timestamps.dat")):
+            out.append((r.animal, r.recording_id))
+    return sorted(out, key=lambda x: (x[1], x[0]))
+
 
 def cohort7_recordings() -> List[Tuple[str, str]]:
     """(animal, recording) pairs the cohort-7 session index marks loadable."""
@@ -97,8 +123,9 @@ def _drift(ks_folder: Path) -> Dict[str, object]:
 # Stage: spikes
 # ---------------------------------------------------------------------------
 
-def spikes_one(animal: str, rec: str) -> Dict[str, object]:
-    dsm, ks, ks_folder = _open(animal, rec)
+def spikes_one(animal: str, rec: str, cohort: str = "cohort7") -> Dict[str, object]:
+    cfg = COHORT_CONFIGS[cohort]
+    dsm, ks, ks_folder = _open(animal, rec, str(REPO_ROOT / cfg) if cfg else None)
     res = ks.filter_cells_by_firing_patterns()
     passed = {int(c) for c in res["passed_clusters"]}
     window = ks.quality_ephys_window()
@@ -112,7 +139,7 @@ def spikes_one(animal: str, rec: str) -> Dict[str, object]:
         dec = us.fano_decomposition(st, window, bin_s=0.5)
         dec1 = us.fano_decomposition(st, window, bin_s=1.0)
         curve = us.fano_curve(st, window)
-        row = {"animal": animal, "recording": rec, "date": rec[:8], "cluster_id": int(cid),
+        row = {"cohort": cohort, "animal": animal, "recording": rec, "date": rec[:8], "cluster_id": int(cid),
                "quality": int(cid) in passed, "held_out_day": rec[:8] in HELD_OUT_DAYS,
                "depth": float(ks.DV[i]) if ks.DV is not None and len(ks.DV) > i else np.nan,
                "window_lo": window[0], "window_hi": window[1], "window_s": window[1] - window[0],
@@ -122,6 +149,7 @@ def spikes_one(animal: str, rec: str) -> Dict[str, object]:
                     "slow_frac_05": dec["slow_frac"], "fano_global_1": dec1["fano_global"],
                     "fano_local_1": dec1["fano_local"], "slow_frac_1": dec1["slow_frac"]})
         row.update({f"fano_c_{b:g}": v for b, v in zip(us.FANO_CURVE_BINS, curve)})
+        row.update(us.fano_windows(st, window))
         rows.append(row)
         if int(cid) in passed:
             q_rates.append(d["rates"])
@@ -141,28 +169,32 @@ def spikes_one(animal: str, rec: str) -> Dict[str, object]:
             "n_clusters": len(ks.ks_ids)}
 
 
-def stage_spikes(only: List[Tuple[str, str]] | None = None) -> None:
-    todo = only or cohort7_recordings()
-    print(f"{len(todo)} cohort-7 animal-recordings (held-out days included, QA only)", flush=True)
+def stage_spikes(only: List[Tuple[str, str]] | None = None, cohort: str = "cohort7") -> None:
+    todo = only or cohort_recordings(cohort)
+    note = " (held-out days included, QA only)" if cohort == "cohort7" else ""
+    print(f"{len(todo)} {cohort} animal-recordings{note}", flush=True)
     CACHE.mkdir(parents=True, exist_ok=True)
     tables, extras, failed = [], {}, []
     for k, (animal, rec) in enumerate(todo):
         f = CACHE / f"spikes_{animal}_{rec}.pkl"
         t0 = time.time()
+        one, how = None, ""
         if f.exists():
             with open(f, "rb") as fh:
                 one = pickle.load(fh)
             how = "cached"
-        else:
+            if not set(REQUIRED_COLUMNS) <= set(one["table"].columns):
+                one, how = None, "stale cache"
+        if one is None:
             try:
-                one = spikes_one(animal, rec)
+                one = spikes_one(animal, rec, cohort)
             except Exception as exc:                      # noqa: BLE001 - report and continue
                 failed.append((animal, rec, repr(exc)))
                 print(f"[{k + 1}/{len(todo)}] {animal} {rec}: FAILED {exc!r}", flush=True)
                 continue
             with open(f, "wb") as fh:
                 pickle.dump(one, fh)
-            how = f"{time.time() - t0:.0f} s"
+            how = f"{time.time() - t0:.0f} s" + (", cache upgraded" if how == "stale cache" else "")
         tables.append(one["table"])
         extras[(animal, rec)] = {key: one[key] for key in one if key != "table"}
         tq = one["table"][one["table"].quality]
@@ -173,11 +205,13 @@ def stage_spikes(only: List[Tuple[str, str]] | None = None) -> None:
     if only is not None:
         return                                            # a subset never overwrites the aggregate
     out = {"table": pd.concat(tables, ignore_index=True), "recordings": extras, "failed": failed,
-           "win_s": us.WIN_S, "fano_curve_bins": us.FANO_CURVE_BINS,
-           "held_out_days_included": HELD_OUT_DAYS}
-    with open(OUT / "stability_spikes_cohort7.pkl", "wb") as fh:
+           "cohort": cohort, "win_s": us.WIN_S, "fano_curve_bins": us.FANO_CURVE_BINS,
+           "fano_windows": us.FANO_WINDOWS, "detrend_s": us.DETREND_S,
+           "held_out_days_included": HELD_OUT_DAYS if cohort == "cohort7" else ()}
+    agg = OUT / f"stability_spikes_{cohort}.pkl"
+    with open(agg, "wb") as fh:
         pickle.dump(out, fh)
-    print(f"wrote {OUT / 'stability_spikes_cohort7.pkl'}; {len(failed)} failed", flush=True)
+    print(f"wrote {agg}; {len(failed)} failed", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +343,8 @@ def stage_confound() -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--stage", choices=("spikes", "deep", "confound"), required=True)
+    ap.add_argument("--cohort", choices=sorted(COHORT_CONFIGS), default="cohort7",
+                    help="spikes stage only (default cohort7)")
     ap.add_argument("--animal", help="e.g. 631 (restricts spikes/deep to one animal)")
     ap.add_argument("--session", help="recording id or date (with --animal)")
     args = ap.parse_args()
@@ -321,9 +357,10 @@ def main() -> int:
         only = [(animal, args.session)]
     if args.stage == "spikes":
         if only:
-            recs = [r for r in cohort7_recordings() if r[0] == only[0][0] and r[1].startswith(only[0][1])]
+            recs = [r for r in cohort_recordings(args.cohort)
+                    if r[0] == only[0][0] and r[1].startswith(only[0][1])]
             only = recs or only
-        stage_spikes(only)
+        stage_spikes(only, args.cohort)
     elif args.stage == "deep":
         stage_deep(only)
     else:

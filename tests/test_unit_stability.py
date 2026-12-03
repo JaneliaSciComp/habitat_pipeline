@@ -215,3 +215,66 @@ def test_amplitude_drift_stationary_vs_fading():
     assert f["range_pct"] > 30
     assert f["log2_last_first"] < -0.5
     assert np.isnan(us.amplitude_drift(t[:150], steady[:150])["range_pct"])
+
+
+# ---------------------------------------------------------------------------
+# Raw versus drift-detrended Fano at 0.5 / 10 / 60 s
+# ---------------------------------------------------------------------------
+
+LONG = (100.0, 100.0 + 5 * 3600.0)           # 300 bins of 60 s, as in a real recording
+
+
+def exact_poisson(rate_fn, rmax, window, rng):
+    """Inhomogeneous Poisson by Lewis-Shedler thinning: exact, unlike the grid-based
+    ``poisson_train``, whose Bernoulli bins give a Fano of 1 - rate * dt."""
+    lo, hi = window
+    t = np.sort(rng.uniform(lo, hi, rng.poisson(rmax * (hi - lo))))
+    return t[rng.random(len(t)) < rate_fn(t) / rmax]
+
+
+def test_detrended_fano_is_one_for_stationary_poisson_at_every_window():
+    rng = np.random.default_rng(10)
+    vals = {b: [] for b in us.FANO_WINDOWS}
+    for _ in range(8):
+        st = exact_poisson(lambda t: np.full_like(t, 4.0), 4.0, LONG, rng)
+        for b in us.FANO_WINDOWS:
+            r = us.detrended_fano(st, LONG, b)
+            vals[b].append((r["fano_raw"], r["fano_detrended"]))
+    for b, v in vals.items():
+        raw, detr = np.mean(v, axis=0)
+        tol = 0.1 if b >= 60 else 0.04               # 8 x 300 bins at 60 s: SE ~ 0.03
+        assert raw == pytest.approx(1.0, abs=tol), b
+        # Unbiased (2000 replicates: 0.999 +/- 0.002 at 60 s); without the
+        # (1 + 1/M) correction it would sit at 1.10.
+        assert detr == pytest.approx(1.0, abs=tol), b
+
+
+def test_detrended_fano_removes_a_tenfold_ramp():
+    lo, hi = LONG
+    st = exact_poisson(lambda t: 1.0 + 9.0 * (t - lo) / (hi - lo), 10.0, LONG, RNG)
+    row = us.fano_windows(st, LONG)
+    assert row["ff_raw_60"] > 30                       # drift dominates the raw 60-s Fano
+    assert row["ff_raw_10"] > 5
+    for b in us.FANO_WINDOWS:
+        assert row[f"ff_detr_{b:g}"] == pytest.approx(1.0, abs=0.25), b
+
+
+def test_detrended_fano_keeps_fast_bursting():
+    rng = np.random.default_rng(2)
+    centres = np.sort(rng.uniform(*LONG, 6000))
+    st = np.sort(np.concatenate([c + rng.uniform(0, 0.05, 8) for c in centres]))
+    r = us.detrended_fano(st, LONG, 0.5)
+    assert r["fano_detrended"] > 5                     # bursts of 8 spikes: Fano ~ 8
+    assert r["fano_detrended"] == pytest.approx(r["fano_raw"], rel=0.1)
+
+
+def test_detrended_fano_drops_edge_bins_and_handles_short_or_empty_trains():
+    r = us.detrended_fano(np.array([]), LONG, 60.0)
+    assert np.isnan(r["fano_raw"]) and np.isnan(r["fano_detrended"])
+    assert r["n_bins"] == 300 and r["n_bins_detrended"] == 290 and r["neighbours"] == 10
+    short = (0.0, 700.0)                               # 11 bins of 60 s, 1 interior bin
+    st = exact_poisson(lambda t: np.full_like(t, 4.0), 4.0, short, RNG)
+    r = us.detrended_fano(st, short, 60.0)
+    assert np.isfinite(r["fano_raw"]) and np.isnan(r["fano_detrended"])
+    with pytest.raises(ValueError):
+        us.detrended_fano(st, short, 60.0, detrend_s=60.0)

@@ -19,6 +19,10 @@ or into the sort). This module separates them:
 ``fano_curve``           Fano factor as a function of bin size. A stationary
                          Poisson train is flat at 1 at every bin size; slow
                          nonstationarity makes the curve rise at long bins.
+``detrended_fano``       Fano at one bin size, raw and after removing the
+                         cell's own slow rate (leave-one-out centred moving
+                         average over ``DETREND_S``), calibrated to 1 for an
+                         inhomogeneous Poisson train.
 ``population_stability`` cells x windows: PC1 of z-scored rates (shared,
                          coordinated change = state) and each cell's trend
                          after PC1 is removed (cell-specific drift).
@@ -55,6 +59,8 @@ WIN_S = 300.0                                    # rate / amplitude window
 FANO_BIN_S = 0.5                                 # the decoding bin (= fano_factor_short)
 FANO_CURVE_BINS = (0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0)
 MIN_BINS_FOR_FANO = 10
+FANO_WINDOWS = (0.5, 10.0, 60.0)                 # raw vs drift-detrended Fano (Misha, 2026-12-03)
+DETREND_S = 600.0                                # slow-drift timescale removed by detrended_fano
 MIN_SPIKES_FOR_CUTOFF = 100
 DROPOUT_FRACTION = 0.1                           # a window "drops out" below 10 % of the median rate
 
@@ -230,6 +236,76 @@ def fano_curve(st: np.ndarray, window: Tuple[float, float],
         if m > 0:
             out[j] = c.var() / m
     return out
+
+
+def detrended_fano(st: np.ndarray, window: Tuple[float, float], bin_s: float,
+                   detrend_s: float = DETREND_S) -> Dict[str, float]:
+    """Raw and slow-drift-detrended Fano factor at one counting window ``bin_s``.
+
+    Bins tile ``window`` from ``window[0]`` (the same grid as ``fano_curve``).
+    ``fano_raw`` = var / mean over all bins (ddof = 0).
+
+    ``fano_detrended`` removes each cell's own slow rate drift. Bin ``i`` is
+    compared with ``lam_i``, the mean count of the other bins in a centred
+    window ``detrend_s`` wide; bin ``i`` itself is left out, so ``lam_i`` does
+    not absorb that bin's noise. The result is::
+
+        fano_detrended = sum (c_i - lam_i)^2 / sum lam_i (1 + 1/M_i)
+
+    ``M_i`` is the number of neighbours, and ``(1 + 1/M_i)`` cancels the
+    variance of ``lam_i`` itself. For an inhomogeneous Poisson train whose rate
+    is roughly linear over ``detrend_s``, the result is therefore about 1 at
+    every bin size, however large the drift. Excess over 1 is variability
+    faster than ``detrend_s``, such as bursts or minute-scale state changes.
+
+    Two limitations. Modulation with a period only a few times ``detrend_s``
+    is only partly removed. The ``(1 + 1/M)`` term assumes neighbouring bins
+    are uncorrelated, which matters only for the largest ``bin_s`` (60 s at
+    the default gives M = 10).
+
+    Bins within ``detrend_s / 2`` of either end of the window are left out of
+    the detrended sum. There the neighbour window is one-sided, and a trend
+    would bias ``lam_i``. ``n_bins_detrended`` is the number of bins that
+    remain. Either value is NaN with fewer than ``MIN_BINS_FOR_FANO`` bins or
+    no spikes.
+    """
+    lo, hi = float(window[0]), float(window[1])
+    half = int(round(detrend_s / (2.0 * bin_s)))
+    if half < 1:
+        raise ValueError(f"detrend_s ({detrend_s}) must be at least 2 x bin_s ({bin_s})")
+    n = int(np.floor((hi - lo) / bin_s))
+    out = {"fano_raw": np.nan, "fano_detrended": np.nan, "mean_count": np.nan,
+           "n_bins": n, "n_bins_detrended": max(n - 2 * half, 0), "neighbours": 2 * half}
+    if n < MIN_BINS_FOR_FANO:
+        return out
+    c = binned_counts(st, lo, bin_s, n).astype(float)
+    m = c.mean()
+    if m <= 0:
+        return out
+    out["mean_count"] = float(m)
+    out["fano_raw"] = float(c.var() / m)
+    interior = np.arange(half, n - half)
+    if len(interior) < MIN_BINS_FOR_FANO:
+        return out
+    cs = np.concatenate(([0.0], np.cumsum(c)))
+    neigh = cs[interior + half + 1] - cs[interior - half] - c[interior]
+    lam = neigh / (2 * half)
+    denom = float(np.sum(lam) * (1.0 + 1.0 / (2 * half)))
+    if denom > 0:
+        out["fano_detrended"] = float(np.sum((c[interior] - lam) ** 2) / denom)
+    return out
+
+
+def fano_windows(st: np.ndarray, window: Tuple[float, float],
+                 bins: Sequence[float] = FANO_WINDOWS,
+                 detrend_s: float = DETREND_S) -> Dict[str, float]:
+    """``detrended_fano`` at each of ``bins``, as flat columns ``ff_raw_<b>`` / ``ff_detr_<b>``."""
+    row: Dict[str, float] = {}
+    for b in bins:
+        r = detrended_fano(st, window, b, detrend_s)
+        row[f"ff_raw_{b:g}"] = r["fano_raw"]
+        row[f"ff_detr_{b:g}"] = r["fano_detrended"]
+    return row
 
 
 # ---------------------------------------------------------------------------

@@ -44,8 +44,9 @@ RATS = [("rat631", "20251216", "cohort 7"), ("rat630", "20251216", "cohort 7"),
         ("rat5675", "20260929", "cohort 9")]
 # units whose spike trains are kept for rasters: the ones the manuscript names (Section
 # 2.5), the v2 figure's examples, the candidates compared for Figure 3 panel e, and
-# Figure 3 version 2's panel a (rat4679 unit 760)
-EXAMPLES = {"rat631": [1140, 862, 669, 1016, 955, 1170, 1119], "rat630": [414, 321, 366],
+# Figure 3 version 2's panel a (rat4679 unit 760), and Figure 3 version 4's group examples
+# (rat631 units 955 and 1107)
+EXAMPLES = {"rat631": [1140, 862, 669, 1016, 955, 1170, 1119, 1107], "rat630": [414, 321, 366],
             "rat4678": [237, 95, 96], "rat4679": [918, 924, 272, 816, 761, 115, 760],
             "rat5675": [599, 961, 348, 700]}
 WINDOW = (-3.0, 4.0)          # s around encounter onset

@@ -220,3 +220,4 @@ reports/figures/
 habitat_pipeline.db.bak_*
 /results
 /scripts/poster
+/scripts/paper

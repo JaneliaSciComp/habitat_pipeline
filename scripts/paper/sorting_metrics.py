@@ -31,7 +31,17 @@ median, worst = highest (ties: most spikes).
 
 The held-out days are read for unit QA only; no events are read.
 
+``--cohorts cohort7 cohort9`` (2026-12-03, Figure S1 version 3) pools both cohorts'
+quality tables and picks the examples over the pool; the output is then
+``sorting_metrics_cohort7_cohort9.pkl``, and the cohort-7-only file is untouched.
+Cohort 9 has no Trodes config with neural channels on the share (its session ``.rec``
+holds the controller alone), so its µV scale is cohort 7's ``spikeScalingToUv``
+(``ASSUMED_UV_PER_BIT``); each row says which (``uv_source``). Same probe (Neuropixels
+1.0) and Kilosort settings, and the raw noise from ``whitening_mat_inv`` is 900-980
+bits per channel on cohort 9 against 585-1308 on cohort 7, so the gain is the same.
+
     python scripts/paper/sorting_metrics.py                 # all 45 (~30-40 min)
+    python scripts/paper/sorting_metrics.py --cohorts cohort7 cohort9
     python scripts/paper/sorting_metrics.py --check rat631 20251216_094334
 """
 
@@ -55,10 +65,22 @@ from analysis.unit_stability import sorting_quality as sq            # noqa: E40
 from analysis.unit_stability import unit_stability as us             # noqa: E402
 
 DATA = REPO / "results" / "paper" / "data"
-QUALITY = DATA / "quality_metrics_cohort7.pkl"
 CACHE = DATA / "sorting_metrics_cache"
 DRIFT_CACHE = DATA / "sorting_metrics_drift_cache"
-OUT = DATA / "sorting_metrics_cohort7.pkl"
+CONFIG = {"cohort7": None, "cohort9": "config/cohort9_paths.json"}
+# cohort 7's Trodes spikeScalingToUv, used where a cohort has no config with neural channels
+ASSUMED_UV_PER_BIT = {"cohort9": 0.018311105685598315}
+
+
+def quality_path(cohort: str) -> Path:
+    return DATA / f"quality_metrics_{cohort}.pkl"
+
+
+def out_path(cohorts) -> Path:
+    return DATA / ("sorting_metrics_" + "_".join(cohorts) + ".pkl")
+
+
+OUT = out_path(["cohort7"])
 EXCLUDED = ("rat613",)                    # as make_figure_v2.QUALITY_EXCLUDED
 FRAC = 0.05
 N_CHUNKS = 20
@@ -66,17 +88,35 @@ MIN_EXAMPLE_SPIKES = 1000
 MIN_DRIFT_WINDOWS = 12                   # >= 1 h of 5-min windows; a range over 2-10 windows is not comparable
 
 
-def quality_table() -> pd.DataFrame:
-    with open(QUALITY, "rb") as fh:
-        t = pickle.load(fh)["table"]
+def quality_table(cohorts=("cohort7",)) -> pd.DataFrame:
+    frames = []
+    for c in cohorts:
+        with open(quality_path(c), "rb") as fh:
+            t = pickle.load(fh)["table"]
+        if "cohort" not in t:
+            t.insert(0, "cohort", c)
+        frames.append(t)
+    t = pd.concat(frames, ignore_index=True)
     return t[~t.animal.isin(EXCLUDED)].copy()
 
 
-def ks_folder_of(animal: str, rec: str) -> Path:
+def ks_folder_of(animal: str, rec: str, cohort: str = "cohort7") -> Path:
     from ingestion.data_paths import DataStorageManager
     from ingestion.kilosort_data_import import _locate_ks_folder
-    dsm = DataStorageManager(animal.replace("rat", ""), rec)
+    cfg = CONFIG[cohort]
+    dsm = DataStorageManager(animal.replace("rat", ""), rec,
+                             config_path=str(REPO / cfg) if cfg else None)
     return _locate_ks_folder(Path(dsm.get_kilosort_path()))
+
+
+def uv_per_bit(ks: Path, cohort: str) -> tuple:
+    """(µV per bit, source): the recording's ``.trodesconf``, else the cohort's assumed value."""
+    try:
+        return sq.trodes_uv_per_bit(sq.find_trodesconf(ks).read_text(errors="ignore")), "trodesconf"
+    except FileNotFoundError:
+        if cohort in ASSUMED_UV_PER_BIT:
+            return ASSUMED_UV_PER_BIT[cohort], "assumed (cohort 7 trodesconf)"
+        raise
 
 
 def load_ops_full(ks: Path) -> dict:
@@ -90,11 +130,12 @@ def _ranges(rows: np.ndarray):
         yield int(part[0]), int(part[-1]) + 1
 
 
-def one_recording(animal: str, rec: str, rows: pd.DataFrame, frac: float = FRAC) -> pd.DataFrame:
-    ks = ks_folder_of(animal, rec)
+def one_recording(animal: str, rec: str, rows: pd.DataFrame, frac: float = FRAC,
+                  cohort: str = "cohort7") -> pd.DataFrame:
+    ks = ks_folder_of(animal, rec, cohort)
     ops = load_ops_full(ks)
     tau_c = float(ops.get("duplicate_spike_ms", 0.25)) / 1000.0
-    uvpb = sq.trodes_uv_per_bit(sq.find_trodesconf(ks).read_text(errors="ignore"))
+    uvpb, uv_source = uv_per_bit(ks, cohort)
 
     clu = np.load(ks / "spike_clusters.npy").ravel()
     tmpl = np.load(ks / "spike_templates.npy").ravel()
@@ -129,6 +170,7 @@ def one_recording(animal: str, rec: str, rows: pd.DataFrame, frac: float = FRAC)
         b, e = np.searchsorted(c_sorted, cid), np.searchsorted(c_sorted, cid, side="right")
         idx = order[b:e]
         row = {"animal": animal, "recording": rec, "cluster_id": cid, "uv_per_bit": uvpb,
+               "uv_source": uv_source,
                "tau_c_s": tau_c, "amp_n": len(idx)}
         if len(idx) == 0:
             out.append(row)
@@ -157,7 +199,7 @@ def one_recording(animal: str, rec: str, rows: pd.DataFrame, frac: float = FRAC)
     return df
 
 
-def drift_recording(animal: str, rec: str, rows: pd.DataFrame) -> pd.DataFrame:
+def drift_recording(animal: str, rec: str, rows: pd.DataFrame, cohort: str = "cohort7") -> pd.DataFrame:
     """Amplitude drift of every cluster: range of 5-min median µV amplitude, % of median.
 
     Times are Kilosort's sample index / 30 kHz (time within the recording);
@@ -165,8 +207,8 @@ def drift_recording(animal: str, rec: str, rows: pd.DataFrame) -> pd.DataFrame:
     timestamps file, and window medians don't need it.
     """
     from ingestion._conventions import SAMPLE_RATE
-    ks = ks_folder_of(animal, rec)
-    uvpb = sq.trodes_uv_per_bit(sq.find_trodesconf(ks).read_text(errors="ignore"))
+    ks = ks_folder_of(animal, rec, cohort)
+    uvpb = uv_per_bit(ks, cohort)[0]
     st = np.load(ks / "spike_times.npy").ravel().astype(np.int64)
     clu = np.load(ks / "spike_clusters.npy").ravel()
     tmpl = np.load(ks / "spike_templates.npy").ravel()
@@ -228,13 +270,13 @@ def pick_amplitude(cand: pd.DataFrame, quality_amp: pd.Series) -> dict:
 
 
 def example_payload(r: pd.Series) -> dict:
-    ks = ks_folder_of(r.animal, r.recording)
+    ks = ks_folder_of(r.animal, r.recording, r.cohort)
     winv_f = ks / "whitening_mat_inv.npy"
     templates = np.load(ks / "templates.npy")
     ptp = sq.unwhitened_peak_ptp(templates, np.load(winv_f) if winv_f.exists() else None)
     tnorm = sq.template_norms(templates)
     p = us.load_per_spike(ks, [int(r.cluster_id)], with_positions=False, with_templates=True)[int(r.cluster_id)]
-    return {"animal": r.animal, "recording": r.recording, "cluster_id": int(r.cluster_id),
+    return {"cohort": r.cohort, "animal": r.animal, "recording": r.recording, "cluster_id": int(r.cluster_id),
             "t": p["t"], "amp_uv": sq.spike_amplitudes_uv(p["amp"], p["template"], ptp, r.uv_per_bit, tnorm),
             "isi": np.diff(p["t"]), "metrics": r.to_dict()}
 
@@ -273,17 +315,19 @@ def check(animal: str, rec: str) -> None:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--check", nargs=2, metavar=("ANIMAL", "RECORDING"))
+    ap.add_argument("--cohorts", nargs="+", default=["cohort7"], choices=sorted(CONFIG))
     args = ap.parse_args(argv)
+    out_file = out_path(args.cohorts)
     logging.basicConfig(level=logging.WARNING)
     if args.check:
         check(*args.check)
         return 0
-    t = quality_table()
+    t = quality_table(args.cohorts)
     CACHE.mkdir(parents=True, exist_ok=True)
-    groups = list(t.groupby(["animal", "recording"], sort=True))
+    groups = list(t.groupby(["cohort", "animal", "recording"], sort=True))
     print(f"{len(groups)} animal-recordings (held-out days included, QA only)", flush=True)
     frames, failed = [], []
-    for k, ((animal, rec), rows) in enumerate(groups):
+    for k, ((cohort, animal, rec), rows) in enumerate(groups):
         f = CACHE / f"{animal}_{rec}.pkl"
         t0 = time.time()
         if f.exists():
@@ -291,7 +335,7 @@ def main(argv=None) -> int:
             how = "cached"
         else:
             try:
-                df = one_recording(animal, rec, rows)
+                df = one_recording(animal, rec, rows, cohort=cohort)
             except Exception as exc:                          # noqa: BLE001 - report and continue
                 failed.append((animal, rec, repr(exc)))
                 print(f"[{k + 1}/{len(groups)}] {animal} {rec}: FAILED {exc!r}", flush=True)
@@ -302,16 +346,19 @@ def main(argv=None) -> int:
         print(f"[{k + 1}/{len(groups)}] {animal} {rec}: {len(df)} clusters, median L-ratio "
               f"{df.l_ratio.median():.3g}, median amp {df.amp_median_uv.median():.0f} µV ({how})", flush=True)
     m = pd.concat(frames, ignore_index=True)
+    if "uv_source" not in m:                                   # caches written before 2026-12-03
+        m["uv_source"] = np.nan
+    m["uv_source"] = m.uv_source.fillna("trodesconf")
     DRIFT_CACHE.mkdir(parents=True, exist_ok=True)
     drifts = []
-    for k, ((animal, rec), rows) in enumerate(groups):
+    for k, ((cohort, animal, rec), rows) in enumerate(groups):
         f = DRIFT_CACHE / f"{animal}_{rec}.pkl"
         t0 = time.time()
         if f.exists():
             dd = pd.read_pickle(f)
         else:
             try:
-                dd = drift_recording(animal, rec, rows)
+                dd = drift_recording(animal, rec, rows, cohort)
             except Exception as exc:                          # noqa: BLE001 - report and continue
                 failed.append((animal, rec, f"drift: {exc!r}"))
                 print(f"[drift {k + 1}/{len(groups)}] {animal} {rec}: FAILED {exc!r}", flush=True)
@@ -332,11 +379,11 @@ def main(argv=None) -> int:
     out = {"table": full, "examples": payload, "failed": failed,
            "settings": {"frac": FRAC, "n_chunks": N_CHUNKS, "l_ratio_n_pcs": sq.L_RATIO_N_PCS,
                         "l_ratio_n_chan": sq.L_RATIO_N_CHAN, "l_ratio_df": sq.L_RATIO_N_PCS * sq.L_RATIO_N_CHAN,
-                        "tau_r_s": sq.TAU_R, "min_example_spikes": MIN_EXAMPLE_SPIKES,
+                        "cohorts": list(args.cohorts), "tau_r_s": sq.TAU_R, "min_example_spikes": MIN_EXAMPLE_SPIKES,
                         "min_drift_windows": MIN_DRIFT_WINDOWS,
                         "n_quality_drift_excluded": int((full.quality & short).sum()),
                         "n_accepted_fp_undefined": int((full.quality & full.hill_undefined.fillna(False).astype(bool)).sum())}}
-    with open(OUT, "wb") as fh:
+    with open(out_file, "wb") as fh:
         pickle.dump(out, fh)
     for sec, ex in payload.items():
         for rank, e in ex.items():
@@ -344,7 +391,7 @@ def main(argv=None) -> int:
             print(f"{sec:9s} {rank:5s}: {e['animal']} {e['recording']} unit {e['cluster_id']}, "
                   f"cutoff {mtr['amp_cutoff']:.3f}, fp {mtr['hill_fp']:.4f}, L {mtr['l_ratio']:.3g}, "
                   f"drift {mtr['amp_drift_pct']:.1f} %")
-    print(f"wrote {OUT.relative_to(REPO)}; {len(failed)} failed", flush=True)
+    print(f"wrote {out_file.relative_to(REPO)}; {len(failed)} failed", flush=True)
     return 0
 
 

@@ -49,15 +49,15 @@ if str(HERE) not in sys.path:
 import make_figure3_v2 as f3  # noqa: E402
 import make_figure3_v3 as v3  # noqa: E402  (every panel below the first row)
 import make_figure_v2 as v2  # noqa: E402
-from make_figure_v2 import (GREEN, OUT, PURPLE, REPO, TICK_PT, _expect, _letter,  # noqa: E402
-                            _short, plt, sp)
+import house_style as hs  # noqa: E402
+from make_figure_v2 import (OUT, REPO, TICK_PT, _expect, _letter, _short, plt, sp)  # noqa: E402
 from make_figure import refined_fdr  # noqa: E402
 from make_figure3 import RESPONSE, rat  # noqa: E402
 from analysis.event_decoding.plot_all_sessions_accuracy import GROUPS  # noqa: E402
 
 FIG_W_MM, FIG_H_MM = v3.FIG_W_MM, v3.FIG_H_MM
 SECTION_GAP_MM = 12.0             # between the partner and the group section of row 1
-OWN, OTHER = GREEN, PURPLE        # Okabe-Ito, distinct from the partner colours
+OWN, OTHER = hs.INGROUP, hs.OUTGROUP   # blue / vermillion, as Yuxin's fig2fghi and fig2lm
 
 # (rat, unit), version 3's first and third partner cells
 PARTNER_EXAMPLES = [("rat631", 1119), ("rat4679", 760)]
@@ -86,7 +86,7 @@ def _section_xlabel(fig, axes, text: str) -> None:
     x1 = max(a.get_position().x1 for a in axes)
     y0 = min(a.get_position().y0 for a in axes)
     h = fig.get_size_inches()[1]
-    fig.text((x0 + x1) / 2, y0 - sp.mm_to_in(3.6) / h, text, ha="center", va="top",
+    fig.text((x0 + x1) / 2, y0 - sp.mm_to_in(4.0) / h, text, ha="center", va="top",
              fontsize=plt.rcParams["axes.labelsize"])
 
 
@@ -144,7 +144,7 @@ def panel_group_examples(fig, spec) -> None:
         auc = v2._auc(resp[own], resp[~own])
         auc = max(auc, 1 - auc)
         aucs.append(round(auc, 2))
-        groups = [("own group", t[own], OWN), ("other group", t[~own], OTHER)]
+        groups = [("Ingroup", t[own], OWN), ("Outgroup", t[~own], OTHER)]
         v2._raster_peth(fig, gs[j], s, groups,
                         f"Rat {_short(animal)}, unit {unit}\nAUC {auc:.2f}, q = {g['q_value'][i]:.3f}",
                         show_y=(j == 0), show_x=False)
@@ -157,7 +157,22 @@ def panel_group_examples(fig, spec) -> None:
     _section_xlabel(fig, axes[1::2], "Time from encounter onset (s)")
 
 
-SECTION_TITLE = {"a": "Partner identity", "b": "Housing group"}
+SECTION_TITLE = {"a": "Individual identity", "b": "Group identity"}
+
+# version 3's wording -> the house style (house_style.py); every key must be found
+RELABEL = {
+    "q < 0.05\n(BH within rat)": "FDR < 0.05\n(within rat)",
+    "not significant": "n.s.",
+    "Fraction\nsignificant": "Significant cells",
+    "Balanced accuracy, own v other group": "Balanced accuracy, ingroup v outgroup",
+    "Rat 631 · own 164 v other 87": "Rat 631 · ingroup 164 v outgroup 87",
+    "block-shuffle null (95%)": "Block-shuffle null (95%)",
+    "filled: p < .05; bar: null 95%": "Filled, p < 0.05; bar, null 95%",
+    "matched: 5 pairs,\nnot tested": "Matched, 5 pairs,\nnot tested",
+    "Position at onset\n(open: not matched)": "Position at onset\n(open, not matched)",
+    "q < 0.05 for": "FDR < 0.05 for",
+    "1 of 5 rats passes; q = .005": "1/5 rats, FDR q = 0.005",
+}
 
 PANELS = {"a": panel_partner_examples, "b": panel_group_examples,
           "c": v3.panel_partner_cells, "d": v3.panel_partner_time,
@@ -194,6 +209,21 @@ def build() -> plt.Figure:
                      SECTION_TITLE[letter], fontsize=TICK_PT + 1, fontweight="bold",
                      ha="left", va="bottom")
         PANELS[letter](fig, spec)
+    print("house style:", hs.harmonise(fig, RELABEL))
+    # panel g's partner keys sat beside a 6-pt title; the 7-pt one needs them further right,
+    # and only panel letters are bold in the house style
+    keys = [t for ax in fig.axes for t in ax.texts
+            if t.get_text().startswith("With ") and hasattr(t, "xyann")]
+    _expect("panel g: partner keys found", len(keys), 4)
+    for t in keys:
+        t.set_fontweight("regular")
+        t.xyann = (t.xyann[0] + 8, t.xyann[1])
+    heads = [t for ax in fig.axes for t in ax.texts
+             if t.get_fontweight() == "bold" and len(t.get_text()) > 1]
+    _expect("bold texts left (panel g's rat headers)", sorted(t.get_text() for t in heads),
+            ["Rat 630", "Rat 631"])
+    for t in heads:
+        t.set_fontweight("regular")
     return fig
 
 

@@ -53,6 +53,7 @@ RANKS = ("best", "ok", "worst")
 RANK_LABEL = {"best": "best", "ok": "median", "worst": "worst accepted"}
 TAU_R_MS, TAU_C_MS = 2.0, 0.25
 MAX_POINTS = 40000                      # amplitude-time scatter, thinned evenly for file size
+FIT_MEDIANS = False                     # version 3: the y axis also holds every window median
 
 
 def _fmt_k(ax) -> None:
@@ -99,7 +100,14 @@ def _short_id(e) -> str:
 # --------------------------------------------------------------------------
 # row 1: isolation and firing
 # --------------------------------------------------------------------------
-def row_isolation(fig, spec, t, q, settings) -> None:
+def count_line(t, q) -> str:
+    """The summary above row 1 (version 2: animal-recordings, rats, days)."""
+    n_rec = t.groupby(["animal", "recording"]).ngroups
+    return (f"{len(t):,} clusters, {len(q):,} quality cells; {n_rec} animal-recordings, "
+            f"{t.animal.nunique()} rats, {t.date.nunique()} days")
+
+
+def row_isolation(fig, spec, t, q, settings, counts=count_line) -> None:
     gs = spec.subgridspec(1, 4, wspace=0.42)
     specs = [
         ("l_ratio", f"L-ratio (df = {settings['l_ratio_df']})", np.logspace(-4, 1, 41), None, None),
@@ -133,10 +141,7 @@ def row_isolation(fig, spec, t, q, settings) -> None:
                       handlelength=0.9, handleheight=0.7, columnspacing=1.2, handletextpad=0.4)
         _letter(fig, ax, "abcd"[k])
     box = spec.get_position(fig)
-    n_rec = t.groupby(["animal", "recording"]).ngroups
-    fig.text(box.x1, box.y1 + 6.0 / FIG_H_MM,
-             f"{len(t):,} clusters, {len(q):,} quality cells; {n_rec} animal-recordings, "
-             f"{t.animal.nunique()} rats, {t.date.nunique()} days",
+    fig.text(box.x1, box.y1 + 6.0 / FIG_H_MM, counts(t, q),
              ha="right", va="bottom", fontsize=TICK_PT)
 
 
@@ -180,6 +185,8 @@ def _amp_time(fig, cell, e, letter, ylabel, title, medians=False) -> None:
         d = amplitude_drift(e["t"], amp)
         a1.plot((d["centers"] - e["t"][0]) / 3600.0, d["medians"], color=BLACK, lw=0.8)
     top = float(np.percentile(amp, 99.5)) * 1.15
+    if medians and FIT_MEDIANS:
+        top = max(top, float(np.nanmax(d["medians"])) * 1.08)
     a1.set_ylim(0, top)
     a1.set_xlim(0, tt[-1])
     a1.set_xlabel(sp.quantity_label("Time", "h"), fontsize=TICK_PT)
@@ -287,15 +294,19 @@ def row_refractory(fig, spec, t, q, examples, settings) -> None:
         _letter(fig, a, letter, dx_mm=-6.0)
 
 
-def build() -> plt.Figure:
+EXPECTED = {"clusters": 13710, "quality cells": 9099, "animal-recordings": 45}
+
+
+def build(sorting=SORTING, expected=EXPECTED, counts=count_line) -> plt.Figure:
     figsize = sp.set_nature_style(width=FIG_W, height_mm=FIG_H_MM, base_font_pt=TICK_PT)
     plt.rcParams["figure.constrained_layout.use"] = False
-    d = _pkl(SORTING)
+    d = _pkl(sorting)
     t = d["table"]
     q = t[t.quality]
-    _expect("clusters", len(t), 13710)
-    _expect("quality cells", len(q), 9099)
-    _expect("animal-recordings", t.groupby(["animal", "recording"]).ngroups, 45)
+    _expect("clusters", len(t), expected["clusters"])
+    _expect("quality cells", len(q), expected["quality cells"])
+    _expect("animal-recordings", t.groupby(["animal", "recording"]).ngroups,
+            expected["animal-recordings"])
     fig = plt.figure(figsize=figsize, layout="none")
     top, bottom, gap = 12.0, 9.0, 16.0                          # mm
     row_h = (FIG_H_MM - top - bottom - 3 * gap) / 4
@@ -304,7 +315,7 @@ def build() -> plt.Figure:
         y1 = 1 - (top + i * (row_h + gap)) / FIG_H_MM
         rows.append(fig.add_gridspec(1, 1, left=0.065, right=0.985, top=y1,
                                      bottom=y1 - row_h / FIG_H_MM)[0])
-    row_isolation(fig, rows[0], t, q, d["settings"])
+    row_isolation(fig, rows[0], t, q, d["settings"], counts)
     row_amplitude(fig, rows[1], t, q, d["examples"]["amplitude"])
     row_refractory(fig, rows[2], t, q, d["examples"]["isi"], d["settings"])
     _section(fig, rows[1], "Spike amplitude")

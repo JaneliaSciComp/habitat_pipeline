@@ -540,6 +540,112 @@ def block_permutation_capacity(labels: np.ndarray, event_times: np.ndarray,
 
 
 # ---------------------------------------------------------------------------
+# 6b. Two-visit designs (meet-and-greet): visit folds and a block-pairing null
+# ---------------------------------------------------------------------------
+
+def _two_visits(labels: np.ndarray, visit: np.ndarray
+                ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """``(classes, codes, visit_ids, in_second)`` after checking the design.
+
+    Every class must occur in both visits, and there must be exactly two.
+    """
+    classes, y = _encode_labels(labels)
+    visit = np.asarray(visit).ravel()
+    if visit.shape != y.shape:
+        raise ValueError("labels and visit must have the same length")
+    visit_ids = np.unique(visit)
+    if visit_ids.size != 2:
+        raise ValueError(f"need exactly 2 visits, got {visit_ids.tolist()}")
+    in_second = visit == visit_ids[1]
+    missing = [str(c) for k, c in enumerate(classes)
+               if not (np.any((y == k) & ~in_second) and np.any((y == k) & in_second))]
+    if missing:
+        raise ValueError(f"classes missing from one visit: {missing}")
+    return classes, y, visit_ids, in_second
+
+
+def visit_folds(visit: np.ndarray) -> np.ndarray:
+    """Fold id per event = its visit (0 = first, 1 = second).
+
+    For designs in which every partner is met in two separate visits (blocks)
+    that are far apart in time: training on one visit and testing on the other
+    asks whether a partner's signature *recurs*, and the classifier cannot
+    learn what a stretch of time looks like and be tested on the same stretch.
+    Pair it with :func:`block_pairing_permutations`, not with a within-block
+    shuffle (when each block holds one partner that shuffle has no freedom).
+    """
+    visit = np.asarray(visit).ravel()
+    ids = np.unique(visit)
+    if ids.size != 2:
+        raise ValueError(f"need exactly 2 visits, got {ids.tolist()}")
+    return (visit == ids[1]).astype(np.intp)
+
+
+def block_pairing_permutations(labels: np.ndarray, visit: np.ndarray,
+                               n_perm: int = 1000, seed: int = 0) -> np.ndarray:
+    """``(n_perm, n_events)`` label vectors that re-pair second-visit blocks.
+
+    The design this is for: each class (partner) is met in exactly one block
+    per visit, so a block is a ``(class, visit)`` pair. First-visit events
+    keep their labels; in each relabelling the second-visit block of class
+    ``k`` takes the label ``pi(k)`` of a random permutation ``pi`` of the
+    classes. Every block stays whole and keeps its time, so drift, block-level
+    state and the order of the blocks are all preserved in the null. Only the
+    link "these two blocks are the same partner" is broken.
+
+    Class counts are *not* preserved, because second-visit blocks differ in
+    size. Pass ``require_rearrangement=False`` to :func:`label_permutation_test`.
+    :func:`time_resolved_population_test` needs no flag.
+
+    Assumptions: as a null this assumes that, without identity coding, the
+    true pairing of first- and second-visit blocks is exchangeable with any
+    other pairing. A confound that makes the two blocks of the same partner
+    alike for another reason would violate it, for example the two visits of a
+    partner sitting at similar points of a non-monotonic state or drift
+    trajectory. Check the pairing's time structure (e.g. the rank correlation
+    of the two visit orders) and decode time alone under the same null.
+    There are ``n_classes!`` pairings. With 2 classes there are 2, the identity
+    is one of them, and the test cannot reach p < 0.5 (see
+    :func:`pairing_capacity`).
+    """
+    labels = np.asarray(labels)
+    classes, y, _, in_second = _two_visits(labels, visit)
+    rng = np.random.default_rng(seed)
+    n_perm = int(n_perm)
+    out = np.empty((n_perm, labels.size), dtype=classes.dtype)
+    out[:] = classes[y][None, :]
+    second = np.flatnonzero(in_second)
+    for i in range(n_perm):
+        pi = rng.permutation(len(classes))
+        out[i, second] = classes[pi[y[second]]]
+    return out
+
+
+def pairing_capacity(labels: np.ndarray, visit: np.ndarray, n_perm: int = 1000,
+                     alpha: float = 0.05) -> Dict:
+    """How much freedom :func:`block_pairing_permutations` has.
+
+    The analogue of :func:`block_permutation_capacity`. ``n_pairings`` is
+    ``n_classes!``. The expected number of relabellings identical to the
+    observed one is ``n_perm / n_pairings``, so ``p_floor_expected`` is about
+    ``max(1 / n_pairings, 1 / (n_perm + 1))``. ``resolvable`` is
+    ``p_floor_expected < alpha``.
+    """
+    classes, y, _, in_second = _two_visits(labels, visit)
+    n_classes = len(classes)
+    n_pairings = math.factorial(n_classes)
+    floor = max(1.0 / n_pairings, 1.0 / (int(n_perm) + 1))
+    return {
+        "n_classes": int(n_classes),
+        "n_pairings": int(n_pairings),
+        "n_events_first_visit": int(np.sum(~in_second)),
+        "n_events_second_visit": int(np.sum(in_second)),
+        "p_floor_expected": float(floor),
+        "resolvable": bool(floor < alpha),
+    }
+
+
+# ---------------------------------------------------------------------------
 # 7. Label-permutation test
 # ---------------------------------------------------------------------------
 
@@ -573,7 +679,8 @@ def _null_summary(observed_per_cell: np.ndarray, null_per_cell: np.ndarray) -> D
 
 def label_permutation_test(X: np.ndarray, labels: np.ndarray, folds: np.ndarray,
                            perms: np.ndarray, alpha: float = 0.05,
-                           keep_null_per_cell: bool = True) -> Dict:
+                           keep_null_per_cell: bool = True,
+                           require_rearrangement: bool = True) -> Dict:
     """Population identity score against a label-permutation null.
 
     ``X`` is ``(n_events, n_cells, p)`` (:func:`event_features`), ``folds`` one
@@ -620,6 +727,10 @@ def label_permutation_test(X: np.ndarray, labels: np.ndarray, folds: np.ndarray,
       than a block (bouts of one partner within a block, with rates that differ
       between bouts for other reasons) is still attributed to identity.
 
+    ``require_rearrangement=False`` admits relabellings that change the
+    class counts, i.e. :func:`block_pairing_permutations`, whose units are
+    whole blocks rather than events. Its assumptions are in that function.
+
     In both cases events are treated as the exchangeable units; a relabelling
     is shared across cells, so the null of the cell-mean keeps the cells'
     noise correlations. The 95th-percentile threshold behind
@@ -638,8 +749,8 @@ def label_permutation_test(X: np.ndarray, labels: np.ndarray, folds: np.ndarray,
     if perms.shape[0] < 1:
         raise ValueError("perms is empty")
     perm_codes = _encode_with(classes, perms)
-    if not np.array_equal(np.sort(perm_codes, axis=1),
-                          np.broadcast_to(np.sort(y), perm_codes.shape)):
+    if require_rearrangement and not np.array_equal(
+            np.sort(perm_codes, axis=1), np.broadcast_to(np.sort(y), perm_codes.shape)):
         raise ValueError("every row of perms must be a rearrangement of labels")
 
     plans = _fold_plans(X, folds)

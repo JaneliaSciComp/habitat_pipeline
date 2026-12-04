@@ -53,6 +53,8 @@ from analysis.event_decoding._lda_decoding import (
     single_cell_lda_decode,
 )
 from analysis._common._stats_utils import majority_class_baseline
+from analysis.event_decoding._imu_baseline import imu_baseline_decode, print_imu_baseline_block
+from ingestion.imu_import import DEFAULT_EVENT_FEATURES as _DEFAULT_IMU_FEATURES
 from ingestion import kilosort_data_import as _kilosort_data_import
 
 DEFAULT_QUALITY_THRESHOLDS = getattr(
@@ -143,7 +145,9 @@ def decode_opponent_identity_population(ks_data,
                                         alpha: float = 0.05,
                                         seed: int = 0,
                                         null_mode: str = 'per_cell',
-                                        restrict_to_ephys_range: bool = True) -> Dict:
+                                        restrict_to_ephys_range: bool = True,
+                                        imu_data=None,
+                                        imu_features: Tuple[str, ...] = _DEFAULT_IMU_FEATURES) -> Dict:
     """Decode opponent identity across the population (per-cell LDA).
 
     ``behavior_type`` may be a single abbreviation (``'EC'``), a list of
@@ -172,6 +176,14 @@ def decode_opponent_identity_population(ks_data,
     an event pulls all-zero features regardless of the true label. Set to
     ``False`` to reproduce the old behavior of decoding every event
     ``_extract_labels`` returns.
+
+    ``imu_data`` (a ``HeadstageImuData`` from ``ingestion.imu_import``, default
+    ``None``) opts into the movement-confound control. The same final events
+    and labels are decoded from event-aligned IMU features alone (window, bin
+    grid and CV folds as the neural decode; see
+    ``analysis.event_decoding._imu_baseline``), and the result goes under
+    ``imu_baseline``. It uses ``n_shuffles`` for its own single permutation
+    test. When off, ``imu_baseline`` is ``None`` and nothing else changes.
     """
     if label_mode not in ('opponent', 'group'):
         raise ValueError(f"label_mode must be 'opponent' or 'group', got {label_mode!r}")
@@ -319,6 +331,13 @@ def decode_opponent_identity_population(ks_data,
         significance_population = sig['population']
         significance_resolution = sig['resolution']
 
+    imu_baseline = None
+    if imu_data is not None:
+        imu_baseline = imu_baseline_decode(
+            imu_data, event_times, opponent_labels, time_window, time_bin_size,
+            cv_folds=cv_folds, features=imu_features, n_shuffles=n_shuffles, seed=seed,
+        )
+
     n_total = len(selected_cluster_ids)
     baseline_accuracy = majority_class_baseline(opponent_labels)
     balanced = [r['balanced_accuracy'] for r in cell_results.values()
@@ -341,6 +360,7 @@ def decode_opponent_identity_population(ks_data,
         'significance': significance,
         'significance_population': significance_population,
         'significance_resolution': significance_resolution,
+        'imu_baseline': imu_baseline,
         'parameters': {
             'animal_of_interest': animal_of_interest,
             'behavior_type': behavior_type,
@@ -359,6 +379,7 @@ def decode_opponent_identity_population(ks_data,
             'restrict_to_ephys_range': restrict_to_ephys_range,
             'ephys_time_range': ephys_time_range,
             'n_events_dropped_outside_ephys_range': n_events_dropped_outside_ephys_range,
+            'imu_features': list(imu_features) if imu_data is not None else None,
             'class_label': _CLASS_LABEL,
             'analysis_title': _ANALYSIS_TITLE,
         },
@@ -386,7 +407,9 @@ def decode_opponent_identity_time_resolved(ks_data,
                                            n_shuffles: int = 0,
                                            selected_opponents: Optional[List[str]] = None,
                                            label_mode: str = 'opponent',
-                                           restrict_to_ephys_range: bool = True) -> Dict:
+                                           restrict_to_ephys_range: bool = True,
+                                           imu_data=None,
+                                           imu_features: Tuple[str, ...] = _DEFAULT_IMU_FEATURES) -> Dict:
     """Population (multi-cell) LDA decoding of opponent identity per time bin.
 
     ``restrict_to_ephys_range`` behaves as in
@@ -394,6 +417,10 @@ def decode_opponent_identity_time_resolved(ks_data,
     events outside the selected cells' spike time range, first via
     ``ephys_time_range`` passed into label extraction, then again against
     the padded ``time_window`` actually used for features.
+
+    ``imu_data`` adds an ``imu_baseline`` key exactly as in
+    ``decode_opponent_identity_population``: one whole-window IMU-only
+    decode, not a per-bin one.
     """
     if label_mode not in ('opponent', 'group'):
         return {'error': f"label_mode must be 'opponent' or 'group', got {label_mode!r}",
@@ -479,6 +506,12 @@ def decode_opponent_identity_time_resolved(ks_data,
 
     core['event_times'] = event_times
     core['labels'] = opponent_labels
+    core['imu_baseline'] = None
+    if imu_data is not None:
+        core['imu_baseline'] = imu_baseline_decode(
+            imu_data, event_times, opponent_labels, time_window, time_bin_size,
+            cv_folds=cv_folds, features=imu_features, n_shuffles=n_shuffles,
+        )
     core['parameters'] = {
         'animal_of_interest': animal_of_interest,
         'behavior_type': behavior_type,
@@ -494,6 +527,7 @@ def decode_opponent_identity_time_resolved(ks_data,
         'restrict_to_ephys_range': restrict_to_ephys_range,
         'ephys_time_range': ephys_time_range,
         'n_events_dropped_outside_ephys_range': n_events_dropped_outside_ephys_range,
+        'imu_features': list(imu_features) if imu_data is not None else None,
         'class_label': _CLASS_LABEL,
         'analysis_title': _ANALYSIS_TITLE,
     }
@@ -529,6 +563,13 @@ def main():
     parser.add_argument('--max_opponents', type=int, default=None,
                         help='Keep only the top N opponents by event count (applied after '
                              'behavior_type and min_events_per_class filters)')
+    parser.add_argument('--config_path', type=str, default=None,
+                        help='Cohort config (default: config/default_paths.json, cohort 7); '
+                             'e.g. config/cohort9_paths.json')
+    parser.add_argument('--imu', action='store_true',
+                        help='Also decode from headstage IMU alone (movement-confound baseline)')
+    parser.add_argument('--imu_features', type=str, nargs='+', default=list(_DEFAULT_IMU_FEATURES),
+                        help='IMU features for the --imu baseline (see ingestion.imu_import.FEATURE_NAMES)')
     parser.add_argument('--save_plots', action='store_true', help='Save plots to files')
     parser.add_argument('--output_dir', type=str, help='Output directory for plots')
 
@@ -548,11 +589,13 @@ def main():
     print(f"Loading data for animal {args.animal_id}, session {args.session_id}")
 
     try:
-        kilosort_path = get_kilosort_path(args.animal_id, args.session_id)[0]
+        kilosort_path = get_kilosort_path(args.animal_id, args.session_id,
+                                          config_path=args.config_path)[0]
         ks_data = load_kilosort_data(kilosort_path)
         print(f"Loaded {len(ks_data.ks_ids)} ephys clusters")
 
-        data_manager = DataStorageManager(args.animal_id, args.session_id)
+        data_manager = DataStorageManager(args.animal_id, args.session_id,
+                                          config_path=args.config_path)
         behavior_data = load_behavioral_events(
             data_manager.get_behavioral_event_files(),
             session_id=data_manager.session_id,
@@ -562,6 +605,12 @@ def main():
         print("Synchronizing behavioral events to ephys clock...")
         sync = DataSyncManager(data_manager, dio_channel=1)
         behavior_data.synchronize_with_ephys(sync, create_new_columns=True)
+
+        imu_data = None
+        if args.imu:
+            from ingestion.imu_import import load_imu_for_session
+            imu_data = load_imu_for_session(data_manager)
+            print(f"Loaded headstage IMU: {imu_data}")
     except Exception as e:
         print(f"Error loading data: {e}")
         return 1
@@ -581,6 +630,8 @@ def main():
         alpha=args.alpha,
         null_mode=args.null_mode,
         max_opponents=args.max_opponents,
+        imu_data=imu_data,
+        imu_features=tuple(args.imu_features),
     )
 
     if results['status'] != 'success':
@@ -595,6 +646,7 @@ def main():
     print(f"Best cell accuracy: {results['best_cell_accuracy']:.1%} "
           f"(Cell ID: {results['best_cell_id']})")
     print_significance_block(results, args.alpha)
+    print_imu_baseline_block(results)
 
     if args.save_plots:
         output_dir = Path(args.output_dir) if args.output_dir else Path.cwd()

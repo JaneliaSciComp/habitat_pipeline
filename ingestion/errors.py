@@ -13,6 +13,10 @@ them; new code can tell the cases apart:
 - :class:`MissingCompanionFile` — the recording exists and its primary files
   are present, but a file needed to load it is not (e.g. the
   ``*.timestamps.dat`` beside ``kilosort4/``).
+
+One exception is not about a missing file and is not a ``FileNotFoundError``:
+:class:`ImuDisabled` (a ``ValueError``). There the file exists but holds no
+data, because the sensor was off.
 """
 
 
@@ -26,3 +30,13 @@ class RecordingNotFound(FileNotFoundError):
 
 class MissingCompanionFile(FileNotFoundError):
     """A recording's primary files exist but a file needed to load it does not."""
+
+
+class ImuDisabled(ValueError):
+    """The headstage IMU was switched off for this recording.
+
+    Not a :class:`FileNotFoundError`: the ``*.analog`` export exists, but its
+    Trodes header says ``Accelerometer: 0`` and ``Gyro: 0`` and every
+    Headstage channel is zeros (all of cohort 7). Raised so that no caller
+    ever reads those zeros as a motionless animal.
+    """

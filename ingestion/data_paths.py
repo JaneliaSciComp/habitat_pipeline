@@ -7,7 +7,8 @@ calibration and sync settings. This module turns ``(animal_id, session_id)``
 into concrete files under those roots:
 
 - **ephys** — ``<ephys>/<YYYYmmdd_HHMMSS>.rec/<rat>/<stem>.kilosort/kilosort4``
-  plus ``<stem>.DIO/…Din<N>.dat``. A ``.rec`` directory is a *day* and may hold
+  plus ``<stem>.DIO/…Din<N>.dat`` and the analog export ``<stem>.analog/``
+  (headstage IMU; see :meth:`Recording.analog_dir`). A ``.rec`` directory is a *day* and may hold
   several recordings; see :func:`_discover_recordings` and
   :func:`_select_recording` for how one is chosen.
 - **video / tracking / events** — found by the session's 8-digit date. On a
@@ -55,7 +56,9 @@ logger = logging.getLogger(__name__)
 # v6 -> v7: animal directories without ``*.kilosort`` output are no longer ephys
 # animals, so a v6 entry may hold a placeholder ``<date>_merged.kilosort`` path
 # where the resolver now gives ``None``.
-_CACHE_VERSION = 7
+# v7 -> v8: ``analog_path`` (the recording's ``<stem>.analog`` directory, the
+# headstage IMU export) was added; a v7 entry lacks it.
+_CACHE_VERSION = 8
 _DEFAULT_CACHE_DIR = Path(__file__).parent.parent / ".cache" / "data_paths"
 _CONFIG_DIR = Path(__file__).parent.parent / "config"
 
@@ -220,6 +223,34 @@ class Recording(NamedTuple):
 
     def dio_path(self, channel: int) -> Path:
         return self.animal_dir / f"{self.stem}.DIO" / f"{self.stem}.dio_Controller_Din{channel}.dat"
+
+    @property
+    def analog_path(self) -> Path:
+        """Where this recording's analog export *would* be, beside its kilosort output."""
+        return self.animal_dir / f"{self.stem}.analog"
+
+    def analog_dir(self) -> Optional[Path]:
+        """The recording's ``<stem>.analog`` directory (headstage IMU), or None if absent.
+
+        Cohort 9 writes it beside ``.kilosort`` in the same animal directory.
+        Cohort 7 writes it to a sibling ``rat4<ddd>`` directory (``rat631`` →
+        ``rat4631``). That sibling holds only ``.analog``/``.timestampoffset``
+        exports, from the same ``.rec`` and with an identical timestamps
+        header, so it is on the same clock. The sibling is used only when
+        the first location is missing, and only with the same stem.
+        Touches the disk (one or two ``is_dir`` calls).
+        """
+        primary = self.analog_path
+        if primary.is_dir():
+            return primary
+        name = self.animal_dir.name
+        if name.lower().startswith('rat') and name[3:].isdigit():
+            sibling = self.animal_dir.parent / f"{name[:3]}4{name[3:]}" / f"{self.stem}.analog"
+            if sibling.is_dir():
+                logger.info("Analog export for %s/%s found in sibling directory %s",
+                            name, self.stem, sibling.parent.name)
+                return sibling
+        return None
 
 
 def _discover_recordings(animal_dir: Path, session_dir_id: str) -> List[Recording]:
@@ -458,6 +489,18 @@ def get_dio_path(animal_id: str, session_id: str, dio_channel: int = 1,
     """
     config = _config or load_config(config_path)
     return [r.recording.dio_path(dio_channel)
+            for r in _resolve_session_animal(animal_id, session_id, config)]
+
+
+def get_analog_path(animal_id: str, session_id: str, config_path: Optional[str] = None,
+                    _config: Optional[dict] = None) -> List[Optional[Path]]:
+    """``<stem>.analog`` directories (headstage IMU) for *animal_id* in *session_id*.
+
+    Resolves exactly like :func:`get_kilosort_path`; an entry is ``None`` where
+    the recording has no analog export (see :meth:`Recording.analog_dir`).
+    """
+    config = _config or load_config(config_path)
+    return [r.recording.analog_dir()
             for r in _resolve_session_animal(animal_id, session_id, config)]
 
 
@@ -766,6 +809,7 @@ class DataStorageManager:
 
         self.kilosort_path: Optional[Path] = None
         self.dio_paths: Dict[int, Path] = {}
+        self.analog_path: Optional[Path] = None
         self.video_files: List[Path] = []
         self.tracking_files: List[Path] = []
         self.behavioral_event_files: List[Path] = []
@@ -821,6 +865,7 @@ class DataStorageManager:
         if resolved is None:
             self.kilosort_path = None
             self.dio_paths = {}
+            self.analog_path = None
             self.recording_id = None
             self.recording_stem = None
             self.is_primary_recording = None
@@ -830,6 +875,7 @@ class DataStorageManager:
         recording, siblings = resolved
         self.kilosort_path = recording.kilosort_path
         self.dio_paths = {ch: recording.dio_path(ch) for ch in range(1, 5)}
+        self.analog_path = _best_effort("analog path", recording.analog_dir, None)
         self.recording_stem = recording.stem
         match = _RECORDING_STAMP_RE.search(recording.stem)
         self.recording_id = match.group(1) if match else None
@@ -871,11 +917,12 @@ class DataStorageManager:
     def _log_availability_summary(self):
         logger.info(
             "Data availability — recording: %s (primary: %s), ephys: %s, "
-            "DIO channels: %s, video: %d, tracking: %d, events: %d, "
+            "DIO channels: %s, analog: %s, video: %d, tracking: %d, events: %d, "
             "pulse_log: %s",
             self.recording_id or 'unresolved', self.is_primary_recording,
             self.kilosort_path is not None,
             list(self.dio_paths.keys()) or "None",
+            self.analog_path is not None,
             len(self.video_files),
             len(self.tracking_files),
             len(self.behavioral_event_files),
@@ -897,6 +944,7 @@ class DataStorageManager:
             "session_id": self.session_id,
             "kilosort_path": opt(self.kilosort_path),
             "dio_paths": {str(ch): str(p) for ch, p in self.dio_paths.items()},
+            "analog_path": opt(self.analog_path),
             "video_files": [str(p) for p in self.video_files],
             "tracking_files": [str(p) for p in self.tracking_files],
             "behavioral_event_files": [str(p) for p in self.behavioral_event_files],
@@ -916,6 +964,7 @@ class DataStorageManager:
 
         self.kilosort_path = opt("kilosort_path")
         self.dio_paths = {int(ch): Path(p) for ch, p in data.get("dio_paths", {}).items()}
+        self.analog_path = opt("analog_path")
         self.video_files = paths("video_files")
         self.tracking_files = paths("tracking_files")
         self.behavioral_event_files = paths("behavioral_event_files")
@@ -971,6 +1020,14 @@ class DataStorageManager:
     def get_dio_path(self, channel: int = 1) -> Optional[Path]:
         """DIO file for *channel* (1-4), or None."""
         return self.dio_paths.get(channel)
+
+    def get_analog_path(self) -> Optional[Path]:
+        """The recording's ``<stem>.analog`` directory (headstage IMU), or None.
+
+        Load it with :func:`ingestion.imu_import.load_imu_data` (or
+        ``load_imu_for_session(dsm)``).
+        """
+        return self.analog_path
 
     def get_video_files(self) -> List[Path]:
         return self.video_files.copy()

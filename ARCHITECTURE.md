@@ -12,6 +12,8 @@ flowchart LR
     Sync --> BE
     video[/tracking files/] --> VT[VideoTrackingData]
     Sync --> VT
+    analog[/headstage analog export/] --> IMU[HeadstageImuData]
+    IMU --> Core
     KS --> PopGeo[population_geometry]
     BE --> PopGeo
     KS --> Core[lda_decoding core]
@@ -221,13 +223,15 @@ Run with `python workflow.py --animal_id 613 --session_id 20251210`. Steps: `par
 
 ## Key Data Structures
 
-**`DataStorageManager`** — central session handle holding `kilosort_path`, `video_files`, `tracking_files`, `behavioral_event_files`, `dio_paths` (channels 1–4), and `pulse_log_path`. Every loader accepts one.
+**`DataStorageManager`** — central session handle holding `kilosort_path`, `analog_path` (headstage IMU export), `video_files`, `tracking_files`, `behavioral_event_files`, `dio_paths` (channels 1–4), and `pulse_log_path`. Every loader accepts one.
 
 **`KilosortData`** (dataclass) — `spike_times_by_cell: List[np.ndarray]`, `ks_ids`, `cluster_info`, `spike_times`, `spike_clusters`, channel/amplitude/DV/XX arrays, `to_load` mask, optional cached `_duration_seconds`, plus a `metadata` dict.
 
 **`BehavioralEventsData`** (dataclass) — `events_data` (DataFrame with `initiator`, `victim`, `winner`, `loser`, `type`, `ts_start`, `ts_end`), `event_files`, `session_id`, `synchronized` flag. After `synchronize_with_ephys`, the DataFrame gains `ts_start_ephys` / `ts_end_ephys` columns (seconds).
 
 **`VideoTrackingData`** (dataclass) — `parsed_data: Dict[str, DataFrame]` (one frame per tracked object), `timestamps`, `tracking_file`, animal/session ids.
+
+**`HeadstageImuData`** (dataclass, [ingestion/imu_import.py](ingestion/imu_import.py)) — `t` (ephys seconds, uniform grid, default 100 Hz), `accel` (n×3, g), `gyro` (n×3, deg/s), NaN in recording gaps, plus a `metadata` dict (gaps, clip fractions, sensor flags, source signature). It is read from the `<stem>.analog/` export, whose `timestamps.dat` is the spike clock, so it needs no sync. Derived signals: `accel_magnitude`, `gyro_magnitude`, `gravity`, `vedba`, `pitch_roll`, `feature(name)`. Helpers: `bin_imu` (spike-binning grid) and `imu_event_features` (decoder event-window grid).
 
 **`DataSyncManager`** — wraps the linear mapping returned by `find_sync_mapping`; exposes `slope`, `intercept`, `convert_ephys_to_behavior(t)`, `convert_behavior_to_ephys(t)`, and a residuals plot.
 

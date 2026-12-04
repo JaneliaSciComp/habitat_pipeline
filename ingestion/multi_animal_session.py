@@ -9,7 +9,9 @@ requires a shared time grid and per-animal binning. This module provides
 ``DataStorageManager`` per animal, exposes lazily-loaded ``KilosortData``
 instances, a single shared ``DataSyncManager``, and a single shared
 ``BehavioralEventsData`` for the session, and bins spikes onto a common
-ephys-second grid via ``get_common_binned_rates``.
+ephys-second grid via ``get_common_binned_rates``. Headstage IMU signals are on
+the same clock (``get_imu``) and bin onto the same grid via
+``get_common_binned_imu``.
 """
 
 from __future__ import annotations
@@ -27,6 +29,9 @@ import pandas as pd
 
 from ingestion.data_paths import DataStorageManager
 from ingestion.ephys_sync import DataSyncManager
+from ingestion.imu_import import (
+    DEFAULT_EVENT_FEATURES, HeadstageImuData, bin_imu, load_imu_for_session,
+)
 from ingestion.kilosort_data_import import (
     DEFAULT_QUALITY_THRESHOLDS, KilosortData, bin_spike_trains, load_kilosort_data,
 )
@@ -87,6 +92,7 @@ class MultiAnimalSession:
 
     dsm_by_animal: Dict[str, DataStorageManager] = field(init=False, default_factory=dict)
     ks_by_animal: Dict[str, KilosortData] = field(init=False, default_factory=dict)
+    imu_by_animal: Dict[str, HeadstageImuData] = field(init=False, default_factory=dict)
     _sync: Optional[DataSyncManager] = field(init=False, default=None, repr=False)
     _events: Optional[BehavioralEventsData] = field(init=False, default=None, repr=False)
 
@@ -112,6 +118,17 @@ class MultiAnimalSession:
             dsm = self.dsm_by_animal[animal_id]
             self.ks_by_animal[animal_id] = load_kilosort_data(dsm.get_kilosort_path())
         return self.ks_by_animal[animal_id]
+
+    def get_imu(self, animal_id: str, **load_kwargs) -> HeadstageImuData:
+        """Load and cache an animal's ``HeadstageImuData`` (already on the ephys clock).
+
+        ``load_kwargs`` go to :func:`ingestion.imu_import.load_imu_data` on the
+        first call only. Later calls return the cached object.
+        """
+        if animal_id not in self.imu_by_animal:
+            dsm = self.dsm_by_animal[animal_id]
+            self.imu_by_animal[animal_id] = load_imu_for_session(dsm, **load_kwargs)
+        return self.imu_by_animal[animal_id]
 
     @property
     def sync(self) -> DataSyncManager:
@@ -270,6 +287,46 @@ class MultiAnimalSession:
                 )
 
         return bin_centers_ref, rates_by_animal
+
+    def get_common_binned_imu(
+        self,
+        bin_size_sec: float,
+        t_start_ephys: Optional[float] = None,
+        t_end_ephys: Optional[float] = None,
+        features=DEFAULT_EVENT_FEATURES,
+        animal_ids: Optional[List[str]] = None,
+        gravity_window_sec: float = 2.0,
+    ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+        """Return ``(bin_centers_ephys, {animal_id: imu})`` on a shared grid.
+
+        Each ``imu`` array is ``(n_features, n_bins)`` of within-bin means
+        (see :func:`ingestion.imu_import.bin_imu`), with NaN where the animal
+        has no IMU data. The bins are those of :meth:`get_common_binned_rates`
+        for the same ``bin_size_sec`` / window, so row *j* of the rates and
+        column *j* here describe the same interval. A missing bound comes from
+        ``get_common_time_window()`` (the quality-cell overlap, which loads
+        spikes). Pass both bounds to avoid that.
+
+        ``animal_ids`` defaults to every animal in the session. An animal
+        whose IMU cannot be loaded (no analog export, or the sensor was off)
+        raises. Pass a subset to skip it.
+        """
+        if t_start_ephys is None or t_end_ephys is None:
+            t0, t1 = self.get_common_time_window()
+            t_start_ephys = t0 if t_start_ephys is None else t_start_ephys
+            t_end_ephys = t1 if t_end_ephys is None else t_end_ephys
+        if t_end_ephys <= t_start_ephys:
+            raise ValueError(
+                f"t_end_ephys ({t_end_ephys}) must be > t_start_ephys ({t_start_ephys})"
+            )
+        out: Dict[str, np.ndarray] = {}
+        centers: Optional[np.ndarray] = None
+        for aid in (animal_ids or self.animal_ids):
+            centers, out[aid] = bin_imu(
+                self.get_imu(aid), bin_size_sec, t_start_ephys, t_end_ephys,
+                features=features, gravity_window_sec=gravity_window_sec,
+            )
+        return centers, out
 
     # ----------------------------------------------------------------------
     # Tracking on the ephys clock

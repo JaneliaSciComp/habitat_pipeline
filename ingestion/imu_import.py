@@ -12,7 +12,9 @@ On disk, one recording's IMU is part of the Trodes analog export,
 - ``<stem>.timestamps.dat`` (``<time uint32>``) holds the absolute hardware
   sample count of every sample. Per-rat exports drop samples (292 gaps and
   31,654 samples for ``20260929_095542/rat4679``), so a sample's time is
-  ``timestamps[i] / SAMPLE_RATE`` and never ``first_timestamp + i``. That is
+  ``timestamps[i] / SAMPLE_RATE`` and never ``first_timestamp + i``. Some
+  exports also repeat a count now and then (``n_duplicate_counts``); that is
+  tolerated, but a count going backwards raises. That is
   exactly the spike clock of :mod:`ingestion.kilosort_data_import`, so IMU
   data needs **no sync of its own**: it is on the ephys clock already, like
   ``spike_times_by_cell`` and the synced events' ``ts_*_ephys``.
@@ -82,7 +84,8 @@ DEFAULT_EVENT_FEATURES: Tuple[str, ...] = ('accel_mag', 'gyro_mag', 'vedba')
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent / ".cache" / "imu"
 
 #: Bump when the cache layout changes; old files are then recomputed.
-_CACHE_FORMAT = 1
+#: 2: ``n_duplicate_counts`` added (repeated counts no longer raise).
+_CACHE_FORMAT = 2
 
 #: Samples per streamed chunk (int16 channel: 64 MB; timestamps: 128 MB).
 _CHUNK_SAMPLES = 1 << 25
@@ -358,6 +361,7 @@ def _decimate(channel_paths: Dict[str, Path], ts_path: Path, block: int) -> Dict
     n_clip = np.zeros(len(IMU_CHANNELS), dtype=np.int64)
     n_gap_samples = 0
     n_gaps = 0
+    n_duplicate_counts = 0
     prev_last: Optional[int] = None
 
     handles = {}
@@ -376,9 +380,14 @@ def _decimate(channel_paths: Dict[str, Path], ts_path: Path, block: int) -> Dict
             if len(ts) != m:
                 raise ValueError(f"{ts_path.name}: short read at sample {done}")
             steps = np.diff(ts) if prev_last is None else np.diff(np.r_[prev_last, ts])
-            if (steps <= 0).any():
-                bad = int(np.flatnonzero(steps <= 0)[0])
-                raise ValueError(f"{ts_path.name}: sample counts are not increasing near sample {done + bad}")
+            if (steps < 0).any():
+                bad = int(np.flatnonzero(steps < 0)[0])
+                raise ValueError(f"{ts_path.name}: sample counts go backwards near sample {done + bad}")
+            # A repeated count (step 0) is a Trodes export artifact, present
+            # identically in the .kilosort companion (cohort 9 merge day: 37 in
+            # rat4678, 30 in rat5675, always one tick). Both samples land in the
+            # same bin, so it only double-weights one 30 kHz sample of ~300.
+            n_duplicate_counts += int(np.count_nonzero(steps == 0))
             gaps = steps[steps > 1]
             n_gaps += int(gaps.size)
             n_gap_samples += int((gaps - 1).sum())
@@ -410,6 +419,7 @@ def _decimate(channel_paths: Dict[str, Path], ts_path: Path, block: int) -> Dict
         'last_count': last,
         'n_gaps': n_gaps,
         'n_gap_samples': n_gap_samples,
+        'n_duplicate_counts': n_duplicate_counts,
         'clip_fraction': {ch: float(n_clip[c] / n) for c, ch in enumerate(IMU_CHANNELS)},
     }
 
@@ -552,6 +562,7 @@ def load_imu_data(analog_dir: Union[str, Path], *,
         'last_count': payload['last_count'],
         'n_gaps': payload['n_gaps'],
         'n_gap_samples': payload['n_gap_samples'],
+        'n_duplicate_counts': payload.get('n_duplicate_counts', 0),
         'clip_fraction': payload['clip_fraction'],
         'block_samples': block,
         'accel_scale_g_per_lsb': accel_scale,

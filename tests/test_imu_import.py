@@ -206,14 +206,27 @@ class TestFailures:
         with pytest.raises(ValueError, match='samples'):
             _load(d, tmp_path)
 
-    def test_non_increasing_counts(self, tmp_path):
+    def test_backward_counts_raise(self, tmp_path):
         d, counts = make_analog_dir(tmp_path, n=6000)
         ts = next(d.glob('*.timestamps.dat'))
         bad = counts.copy()
-        bad[3000] = bad[2999]
+        bad[3000] = bad[2999] - 5
         _write_trodes(ts, '<time uint32>', bad.astype('<u4'))
-        with pytest.raises(ValueError, match='not increasing'):
+        with pytest.raises(ValueError, match='backwards'):
             _load(d, tmp_path)
+
+    def test_repeated_counts_are_tolerated_and_counted(self, tmp_path):
+        """Real exports repeat a count now and then (identically in the kilosort
+        companion): ``...010, 011, 012, 012, 013``."""
+        d, counts = make_analog_dir(tmp_path, n=6000)
+        ts = next(d.glob('*.timestamps.dat'))
+        dup = counts.copy()
+        dup[3000:] -= 1                      # sample 3000 repeats sample 2999's count
+        _write_trodes(ts, '<time uint32>', dup.astype('<u4'))
+        imu = _load(d, tmp_path)
+        assert imu.metadata['n_duplicate_counts'] == 1
+        assert imu.metadata['n_gap_samples'] == 0
+        assert np.allclose(imu.accel_magnitude, 1.0, atol=1e-3)
 
 
 # ---------------------------------------------------------------------------

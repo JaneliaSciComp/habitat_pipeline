@@ -237,8 +237,9 @@ def _movement_matrix(L: dict) -> tuple:
     return X, valid
 
 
-def prepare(rat: str) -> dict:
-    L = ctn._load(_cache(rat))
+def prepare(rat: str, L: dict = None) -> dict:
+    """Signals for the merge day (``L`` from the load cache), or for any loaded recording."""
+    L = ctn._load(_cache(rat)) if L is None else L
     d = ctn._load(ctn._cache("extract", rat, L["recording"]))
     Y = (L["counts"] / DT).astype(np.float32)                   # Hz
     X, valid = _movement_matrix(L)

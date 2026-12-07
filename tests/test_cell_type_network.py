@@ -511,3 +511,73 @@ class TestManifolds:
         A = np.eye(5)[:, :2]
         assert mf.principal_angles_deg(A, A[:, :1])[0] == pytest.approx(0, abs=1e-6)
         assert mf.principal_angles_deg(A[:, :1], np.eye(5)[:, 3:4])[0] == pytest.approx(90)
+
+
+class TestManifoldExtensions:
+    def test_window_means_nan_aware(self):
+        from analysis.cell_type_network import manifolds as mf
+        V = np.arange(100, dtype=float)[:, None].repeat(2, 1)
+        V[30, 1] = np.nan
+        f = mf.window_means(V, np.array([5.0]), 0.0, 0.1, windows=((-2.0, -1.0), (0.0, 1.0)))
+        # onset 5 s = bin 50: [-2,-1) -> bins 30..39, [0,1) -> bins 50..59
+        assert f[0, 0] == pytest.approx(34.5) and f[0, 1] == pytest.approx(35.0)
+        assert f[0, 2] == pytest.approx(54.5) and f[0, 3] == pytest.approx(54.5)
+
+    def test_match_controls_nearest_unused_within_time(self):
+        from analysis.cell_type_network import manifolds as mf
+        f_c = np.array([[0.0], [1.0], [2.0], [10.0], [0.1]])
+        t_c = np.array([0.0, 0.0, 0.0, 0.0, 5000.0])
+        idx = mf.match_controls(np.array([[0.0], [0.05]]), np.array([0.0, 0.0]), f_c, t_c,
+                                k=1, max_dt_s=100, seed=0)
+        assert sorted(idx.ravel()) == [0, 1]            # 4 is too far in time; no reuse
+        idx = mf.match_controls(np.array([[0.0]]), np.array([0.0]), f_c[:1], t_c[:1],
+                                k=2, max_dt_s=100, seed=0)
+        assert (idx == -1).all()
+
+    def test_matched_set_test_calibrated_and_detects(self):
+        from analysis.cell_type_network import manifolds as mf
+        rng = np.random.default_rng(3)
+        n_ev, k, n_u = 40, 4, 60
+        types = np.array(["RS"] * 40 + ["FS"] * 20, dtype=object)
+        strata = np.zeros(n_u, int)
+        ps = []
+        for s in range(150):
+            G = rng.standard_normal((n_ev, k + 1, n_u))
+            ps.append(mf.matched_set_test(G, types, strata, n_perm=99, seed=s)["p_contrast"])
+        ps = np.array(ps)
+        assert np.mean(ps < 0.1) < 0.17 and 0.3 < np.mean(ps < 0.5) < 0.62   # valid, near nominal
+        G = rng.standard_normal((n_ev, k + 1, n_u))
+        G[:, 0, 40:] -= 0.5                                # FS down at the event only
+        r = mf.matched_set_test(G, types, strata, n_perm=499, seed=1)
+        assert r["contrast"] > 0.3 and r["p_contrast"] < 0.01 and r["mean_FS"] < -0.3
+
+    def test_pooled_contrast_keeps_strata_within_recording(self):
+        from analysis.cell_type_network import manifolds as mf
+        rng = np.random.default_rng(4)
+        t = np.array(["RS", "RS", "FS", "FS"], dtype=object)
+        a = {"m": np.array([1.0, 1.0, 0.0, 0.0]), "M": rng.standard_normal((50, 4)), "types": t,
+             "strata": np.array([0, 0, 0, 0])}
+        b = {"m": np.array([5.0, 5.0, 5.0, 5.0]), "M": rng.standard_normal((50, 4)), "types": t,
+             "strata": np.array([0, 0, 0, 0])}
+        r = mf.pooled_contrast([a, b])
+        assert r["contrast"] == pytest.approx(0.5)       # recording offsets do not leak in
+        assert r["null_contrast"].shape == (50,)
+
+    def test_rs_fs_test_unchanged_by_refactor(self):
+        from analysis.cell_type_network import manifolds as mf
+        rng = np.random.default_rng(5)
+        n_bins, n_u = 6000, 30
+        Y = rng.poisson(2.0, (n_bins, n_u)).astype(float)
+        cs = mf._cumsum0(Y)
+        sd = Y.std(0)
+        on = np.sort(rng.uniform(10, 590, 25))
+        types = np.array(["RS"] * 20 + ["FS"] * 10, dtype=object)
+        st = mf.rate_strata(Y.mean(0), 3)
+        r = mf.rs_fs_test(cs, sd, on, 0.0, 0.1, n_bins, types, st, n_shift=50, seed=9)
+        s = mf.shift_null_changes(cs, sd, on, 0.0, 0.1, n_bins, n_shift=50, seed=9)
+        c, _, _ = mf._stratified_contrast_many(s["M"], types, st)
+        assert np.array_equal(c, r["null_contrast"])
+        assert np.allclose(s["m"], r["unit_change"])
+        rc = mf.rs_fs_test(cs, sd, on, 0.0, 0.1, n_bins, types, st, n_shift=50, seed=9,
+                           resp=(-0.5, 0.5))
+        assert not np.allclose(rc["unit_change"], r["unit_change"])

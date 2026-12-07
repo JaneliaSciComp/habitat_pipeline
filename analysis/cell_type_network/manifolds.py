@@ -179,31 +179,46 @@ def shift_offsets(n_shift: int, span_s: float, min_shift_s: float, rng) -> np.nd
     return rng.uniform(min_shift_s, span_s - min_shift_s, n_shift)
 
 
-def rs_fs_test(cs: np.ndarray, sd: np.ndarray, onsets: np.ndarray, t0: float, dt: float,
-               n_bins: int, types: np.ndarray, strata: np.ndarray, *, n_shift: int,
-               seed: int, min_shift_s: float = 60.0,
-               valid_bins: Optional[np.ndarray] = None) -> Dict[str, object]:
-    """Observed RS-FS contrast of standardised event-locked change, with a circular-shift null.
+def shift_null_changes(cs: np.ndarray, sd: np.ndarray, onsets: np.ndarray, t0: float, dt: float,
+                       n_bins: int, *, n_shift: int, seed: int, min_shift_s: float = 60.0,
+                       valid_bins: Optional[np.ndarray] = None,
+                       resp: Tuple[float, float] = RESP, base: Tuple[float, float] = BASE
+                       ) -> Dict[str, np.ndarray]:
+    """Per-unit standardised change for the observed onsets and for ``n_shift``
+    circular shifts of all of them together: ``m`` (n_units,), ``M`` (n_shift, n_units).
 
     Shifted onsets wrap within the part of the grid where both windows fit, and
     must pass the same coverage rule (``valid_bins``) as the observed ones; a
     shifted onset that fails is dropped from that draw only.
     """
-    pad_lo, pad_hi = min(BASE[0], RESP[0]), max(BASE[1], RESP[1])
+    pad_lo, pad_hi = min(base[0], resp[0]), max(base[1], resp[1])
     lo_t, hi_t = t0 - pad_lo + dt, t0 + n_bins * dt - pad_hi - dt
     span = hi_t - lo_t
-    ok = valid_onsets(onsets, t0, dt, n_bins, valid_bins)
+    ok = valid_onsets(onsets, t0, dt, n_bins, valid_bins, resp=resp, base=base)
     on = np.asarray(onsets, float)[ok]
-    delta = event_changes(cs, on, t0, dt) / sd[None, :]
-    m = delta.mean(0)
-    obs = stratified_contrast(m, types, strata)
+    delta = event_changes(cs, on, t0, dt, resp, base) / sd[None, :]
     rng = np.random.default_rng(seed)
     offs = shift_offsets(n_shift, span, min_shift_s, rng)
     M = np.empty((n_shift, cs.shape[1]))
     for k, o in enumerate(offs):
         sh = lo_t + np.mod(on - lo_t + o, span)
-        okk = valid_onsets(sh, t0, dt, n_bins, valid_bins)
-        M[k] = (event_changes(cs, sh[okk], t0, dt) / sd[None, :]).mean(0)
+        okk = valid_onsets(sh, t0, dt, n_bins, valid_bins, resp=resp, base=base)
+        M[k] = (event_changes(cs, sh[okk], t0, dt, resp, base) / sd[None, :]).mean(0)
+    return {"m": delta.mean(0), "M": M, "delta": delta, "onsets": on}
+
+
+def rs_fs_test(cs: np.ndarray, sd: np.ndarray, onsets: np.ndarray, t0: float, dt: float,
+               n_bins: int, types: np.ndarray, strata: np.ndarray, *, n_shift: int,
+               seed: int, min_shift_s: float = 60.0,
+               valid_bins: Optional[np.ndarray] = None,
+               resp: Tuple[float, float] = RESP, base: Tuple[float, float] = BASE
+               ) -> Dict[str, object]:
+    """Observed RS-FS contrast of standardised event-locked change, with a circular-shift
+    null (:func:`shift_null_changes`)."""
+    s = shift_null_changes(cs, sd, onsets, t0, dt, n_bins, n_shift=n_shift, seed=seed,
+                           min_shift_s=min_shift_s, valid_bins=valid_bins, resp=resp, base=base)
+    m, M, delta, on = s["m"], s["M"], s["delta"], s["onsets"]
+    obs = stratified_contrast(m, types, strata)
     c, mr, mf = _stratified_contrast_many(M, types, strata)
     return {**obs, "n_events": int(on.size), "unit_change": m, "event_delta": delta,
             "null_contrast": c, "null_mean_RS": mr, "null_mean_FS": mf,
@@ -448,3 +463,137 @@ def matched_connection_test(r: np.ndarray, connected: np.ndarray, strata: np.nda
             "n_unconnected": int(r.size - n_conn), "n_strata": int(n_g.size),
             "mean_r_connected": float(r[connected].mean()) if n_conn else np.nan,
             "mean_r_unconnected": float(r[~connected].mean()) if r.size > n_conn else np.nan}
+
+
+# ---------------------------------------------------------------------------
+# Movement-matched controls (family 25)
+# ---------------------------------------------------------------------------
+
+MATCH_WINDOWS = ((-2.0, -1.0), (0.0, 0.5), (0.5, 1.0))
+
+
+def window_means(V: np.ndarray, onsets: np.ndarray, t0: float, dt: float,
+                 windows: Sequence[Tuple[float, float]] = MATCH_WINDOWS) -> np.ndarray:
+    """``(n_onsets, n_windows * n_vars)`` NaN-aware mean of each column of ``V``
+    (n_bins, n_vars) in each window; NaN where a window has no finite bin."""
+    V = np.asarray(V, float)
+    fin = np.isfinite(V)
+    cs = _cumsum0(np.where(fin, V, 0.0))
+    cn = _cumsum0(fin.astype(float))
+    out = []
+    for w in windows:
+        lo, hi = window_index(onsets, t0, dt, w)
+        lo, hi = np.clip(lo, 0, V.shape[0]), np.clip(hi, 0, V.shape[0])
+        n = cn[hi] - cn[lo]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out.append(np.where(n > 0, (cs[hi] - cs[lo]) / n, np.nan))
+    return np.hstack(out)
+
+
+def match_controls(f_ev: np.ndarray, t_ev: np.ndarray, f_cand: np.ndarray, t_cand: np.ndarray,
+                   *, k: int, max_dt_s: float, seed: int, min_sep_s: float = 0.0,
+                   order: str = "random") -> np.ndarray:
+    """``(n_events, k)`` indices into the candidates: for each event the ``k`` nearest
+    unused candidates in feature space (features z-scored by the candidate pool)
+    within ``max_dt_s`` of it in time. Greedy, without replacement across events;
+    every pick also uses up the candidates within ``min_sep_s`` of it, so controls
+    are not near-copies of each other. Events are taken in random order, or with
+    ``order='hardest'`` farthest from the candidate mean first (ties broken by the
+    seeded permutation). -1 where too few candidates are left.
+    """
+    mu, sdv = np.nanmean(f_cand, 0), np.nanstd(f_cand, 0)
+    sdv = np.where(sdv > 0, sdv, 1.0)
+    ze, zc = (f_ev - mu) / sdv, (f_cand - mu) / sdv
+    used = np.zeros(len(f_cand), bool)
+    out = np.full((len(f_ev), k), -1, np.int64)
+    perm = np.random.default_rng(seed).permutation(len(f_ev))
+    if order == "hardest":
+        perm = perm[np.argsort(-(ze[perm] ** 2).sum(1), kind="stable")]
+    srt = np.argsort(t_cand, kind="stable")
+    ts = t_cand[srt]
+    for i in perm:
+        ok = ~used & (np.abs(t_cand - t_ev[i]) <= max_dt_s)
+        idx = np.nonzero(ok)[0]
+        if idx.size < k:
+            continue
+        d = ((zc[idx] - ze[i]) ** 2).sum(1)
+        picks, blocked = [], set()
+        for j in idx[np.argsort(d, kind="stable")]:
+            if j in blocked:
+                continue
+            picks.append(j)
+            if len(picks) == k:
+                break
+            if min_sep_s > 0:
+                lo_ = np.searchsorted(ts, t_cand[j] - min_sep_s, "left")
+                hi_ = np.searchsorted(ts, t_cand[j] + min_sep_s, "right")
+                blocked.update(srt[lo_:hi_].tolist())
+        if len(picks) < k:
+            continue
+        out[i] = picks
+        for j in picks:
+            used[j] = True
+            if min_sep_s > 0:
+                lo_ = np.searchsorted(ts, t_cand[j] - min_sep_s, "left")
+                hi_ = np.searchsorted(ts, t_cand[j] + min_sep_s, "right")
+                used[srt[lo_:hi_]] = True
+    return out
+
+
+def standardized_mean_diff(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Per column (mean a - mean b) / pooled SD."""
+    sp = np.sqrt((np.nanvar(a, 0) + np.nanvar(b, 0)) / 2)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return (np.nanmean(a, 0) - np.nanmean(b, 0)) / sp
+
+
+def matched_set_test(G: np.ndarray, types: np.ndarray, strata: np.ndarray, *, n_perm: int,
+                     seed: int) -> Dict[str, object]:
+    """RS-FS contrast of (event - mean of its matched controls), matched-set permutation.
+
+    ``G`` is ``(n_events, k + 1, n_units)`` standardised changes, member 0 the event and
+    1..k its controls. Under the null the event is exchangeable with its controls, so
+    each draw relabels one member of every set, chosen uniformly, as the event.
+    """
+    n_ev, kp1, _ = G.shape
+    S = G.sum(1)
+
+    def diff(J):
+        pick = G[np.arange(n_ev), J]
+        return (pick - (S - pick) / (kp1 - 1)).mean(0)
+
+    m = diff(np.zeros(n_ev, np.int64))
+    obs = stratified_contrast(m, types, strata)
+    rng = np.random.default_rng(seed)
+    M = np.empty((n_perm, G.shape[2]))
+    for d in range(n_perm):
+        M[d] = diff(rng.integers(0, kp1, n_ev))
+    c, mr, mfs = _stratified_contrast_many(M, types, strata)
+    return {**obs, "n_events": int(n_ev), "unit_diff": m, "null_contrast": c,
+            "p_contrast": p_two_sided(obs["contrast"], c),
+            "p_mean_RS": p_two_sided(obs["mean_RS"], mr),
+            "p_mean_FS": p_two_sided(obs["mean_FS"], mfs)}
+
+
+# ---------------------------------------------------------------------------
+# Pooling recordings (family 26)
+# ---------------------------------------------------------------------------
+
+def pooled_contrast(parts: Sequence[Dict[str, np.ndarray]]) -> Dict[str, object]:
+    """RS-FS contrast over the units of several recordings, strata kept within recording.
+
+    Each part holds ``m`` (n_units,), ``M`` (n_draws, n_units) from the same draw count,
+    ``types`` and ``strata``. Draw ``d`` of the pooled null combines draw ``d`` of every
+    recording; the recordings' shifts are independent, so this is a valid joint null.
+    """
+    m = np.concatenate([p["m"] for p in parts])
+    M = np.hstack([p["M"] for p in parts])
+    types = np.concatenate([np.asarray(p["types"], dtype=object) for p in parts])
+    strata = np.concatenate([np.where(np.asarray(p["strata"]) >= 0,
+                                      i * 1000 + np.asarray(p["strata"]), -1)
+                             for i, p in enumerate(parts)])
+    obs = stratified_contrast(m, types, strata)
+    c, mr, mfs = _stratified_contrast_many(M, types, strata)
+    return {**obs, "null_contrast": c, "p_contrast": p_two_sided(obs["contrast"], c),
+            "p_mean_RS": p_two_sided(obs["mean_RS"], mr),
+            "p_mean_FS": p_two_sided(obs["mean_FS"], mfs), "null_sd": float(np.std(c))}

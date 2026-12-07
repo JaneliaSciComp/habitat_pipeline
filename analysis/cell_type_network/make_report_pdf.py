@@ -72,6 +72,22 @@ FIGS_P3 = {
                 ("fig_p3_angles",
         "Figure 5. Smallest principal angle between subspaces (event: top 3 PCs of the event-locked "
         "mean; decoder: 1-D weight vector); grey: random subspace pairs above their 5th percentile.")],
+    "### Family 25.": [("fig_p3x_compare",
+        "Figure 6. RS&minus;FS contrast per rat and event family under family 23 ([0,1) s, movement-regressed; "
+        "diamond: its raw-rate sensitivity), family 24 (centred window [&minus;0.5,0.5) s) and family 25 "
+        "(IMU-matched controls, raw rates). Grey: each test's own null 95%; filled: q_family &lt; .05 within "
+        "its own family; faded: not declared."),
+                       ("fig_p3x_components",
+        "Figure 7. The mean RS (blue) and FS (orange) change behind each contrast of Figure 6, waveform tier; "
+        "filled: that component's own uncorrected p &lt; .05 (descriptive).")],
+    "### Family 26.": [("fig_p3x_feral",
+        "Figure 8. Family 26, FERAL multi-day: pooled RS&minus;FS contrast per rat and family (line; solid if "
+        "q_family &lt; .05) with the pooled null 95% (grey), and the contrast of each single recording "
+        "(open circles; MMDD and block start hour). Waveform tier, movement-regressed.")],
+    "### rat5675 exploration": [("fig_p3x_5675",
+        "Figure 9. Exploratory, not declared: rat5675 agonistic events split by focal role and event type, "
+        "[0,1) s and centred windows. Left: mean RS/FS change; middle/right: RS&minus;FS contrast (circle: "
+        "movement-regressed; diamond: raw) with the shift null 95%. Filled: uncorrected p &lt; .05.")],
 }
 
 

@@ -276,6 +276,12 @@ REQUIREMENTS: Dict[str, Tuple[Req, ...]] = {
             reason='A shared subspace needs two simultaneously-recorded animals.',
             hazards=('HZ-API-007',)),
     ),
+    # Spike-only (CCG connectivity of one animal): no sync, events or tracking, so
+    # only the path and the cell count of _COMMON apply.
+    'ephys.cell_type_network': (_COMMON[0], _COMMON[2]),
+    # Event-locked FS/RS changes and behavioural subspaces: needs the clock (events,
+    # tracking) as well as spikes.
+    'ephys.cell_type_manifolds': _COMMON,
 }
 
 #: Manifest paths enumerating the legal values of each sweepable parameter, so

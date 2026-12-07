@@ -148,6 +148,10 @@ _ANALYSIS_ENTRY_POINTS = {
     'ephys.decode_partner_distance':
         'analysis.partner_distance.decode_partner_distance:decode_partner_distance',
     'ephys.identity_controls': 'analysis.identity_controls.run_identity_controls:run_identity_controls',
+    'ephys.cell_type_network':
+        'analysis.cell_type_network.run_cell_type_network:network_one',
+    'ephys.cell_type_manifolds':
+        'analysis.cell_type_network.run_manifolds:analyze_rat',
 }
 
 #: Params that describe *where* a run wrote things rather than *what* it

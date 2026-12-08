@@ -152,6 +152,8 @@ _ANALYSIS_ENTRY_POINTS = {
         'analysis.cell_type_network.run_cell_type_network:network_one',
     'ephys.cell_type_manifolds':
         'analysis.cell_type_network.run_manifolds:analyze_rat',
+    'ephys.feature_manifolds':
+        'analysis.feature_manifolds.run_feature_manifolds:analyze',
 }
 
 #: Params that describe *where* a run wrote things rather than *what* it

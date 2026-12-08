@@ -282,6 +282,9 @@ REQUIREMENTS: Dict[str, Tuple[Req, ...]] = {
     # Event-locked FS/RS changes and behavioural subspaces: needs the clock (events,
     # tracking) as well as spikes.
     'ephys.cell_type_manifolds': _COMMON,
+    # Joint encoding model of movement, space, social and identity features and the
+    # geometry of their subspaces: spikes, clock, events (and tracking for cohort 7).
+    'ephys.feature_manifolds': _COMMON,
 }
 
 #: Manifest paths enumerating the legal values of each sweepable parameter, so

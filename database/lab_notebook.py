@@ -1615,6 +1615,42 @@ class LabNotebook:
             db_session.refresh(family)
             return family
 
+    def supersede_family(self, old_family_id: int, new_family_id: int, *,
+                         reason: str, actor: str) -> TestFamily:
+        """Mark a family as replaced by another, on the record.
+
+        For a family whose tests have to be run again, for example because
+        its input data were replaced. The old family keeps every row, test
+        and q-value it had. It gains ``status='superseded'``, a pointer to the
+        replacement and a dated note, so a report can show the result moved
+        and why. Nothing is deleted or rewritten. A family can be superseded
+        once, never by itself, and a missing reason is refused.
+        """
+        if not reason or not str(reason).strip():
+            raise ValueError("superseding a test family requires a reason")
+        if int(old_family_id) == int(new_family_id):
+            raise ValueError("a family cannot supersede itself")
+        with self.get_db_session() as db_session:
+            old = db_session.get(TestFamily, old_family_id)
+            new = db_session.get(TestFamily, new_family_id)
+            if old is None:
+                raise ValueError(f"No test family with id {old_family_id}")
+            if new is None:
+                raise ValueError(f"No test family with id {new_family_id}")
+            if old.superseded_by_id is not None:
+                raise ValueError(f"family {old_family_id} was already superseded by "
+                                 f"{old.superseded_by_id}")
+            stamp = datetime.utcnow().isoformat()
+            old.status = 'superseded'
+            old.superseded_by_id = int(new_family_id)
+            old.notes = ((old.notes or '') + f"\n[{stamp}] superseded by family "
+                         f"{new_family_id} ({actor}): {reason}").strip()
+            new.notes = ((new.notes or '') + f"\n[{stamp}] supersedes family "
+                         f"{old_family_id} ({actor}): {reason}").strip()
+            db_session.commit()
+            db_session.refresh(old)
+            return old
+
     def family_tests(self, test_family_id: int) -> List[FamilyTest]:
         with self.get_db_session() as db_session:
             return db_session.query(FamilyTest).filter(

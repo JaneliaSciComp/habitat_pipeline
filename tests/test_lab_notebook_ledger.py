@@ -416,6 +416,36 @@ class TestGetOrCreateTestFamily:
         assert a.id != b.id
 
 
+class TestSupersedeFamily:
+    def test_old_family_is_kept_and_linked(self, nb, family):
+        _record_iter12(nb, family.id)
+        before = nb.family_fdr(family.id)
+        new = nb.get_or_create_test_family('decode_location 631/20251210 [rerun]')
+        old = nb.supersede_family(family.id, new.id, reason='input data replaced',
+                                  actor='test')
+        assert old.status == 'superseded'
+        assert old.superseded_by_id == new.id
+        assert 'input data replaced' in old.notes
+        from database.lab_notebook import TestFamily
+        with nb.get_db_session() as db:
+            assert f'supersedes family {family.id}' in db.get(TestFamily, new.id).notes
+        # Nothing about the old family's results changes.
+        assert nb.family_fdr(family.id)['per_test'] == before['per_test']
+
+    def test_requires_a_reason(self, nb, family):
+        new = nb.get_or_create_test_family('other')
+        with pytest.raises(ValueError):
+            nb.supersede_family(family.id, new.id, reason='  ', actor='test')
+
+    def test_only_once_and_not_by_itself(self, nb, family):
+        new = nb.get_or_create_test_family('other')
+        with pytest.raises(ValueError):
+            nb.supersede_family(family.id, family.id, reason='x', actor='test')
+        nb.supersede_family(family.id, new.id, reason='x', actor='test')
+        with pytest.raises(ValueError):
+            nb.supersede_family(family.id, new.id, reason='again', actor='test')
+
+
 class TestExistingApiUnchanged:
     def test_recompute_family_significance_still_works(self, nb):
         """The campaign-level method predates the ledger and must be untouched."""

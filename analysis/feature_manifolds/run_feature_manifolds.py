@@ -98,9 +98,42 @@ FAM_NOTES = {
 }
 logger = logging.getLogger(__name__)
 
+# --- smoothing sensitivity (decision 2026-12-08). The primary run (families 27/28) has
+# smooth_s = 0. Each width is a separate run with its own result cache, output directory and
+# pair of families, declared before any smoothed result exists; design, seeds, CV and nulls are
+# the same as the primary, so the comparison is paired.
+SMOOTH_SIGMAS_S = (0.25, 0.5)
 
-def _cache(kind: str, rat: str) -> Path:
-    return CACHE / f"{kind}_{rat}_{ctn.MERGE[rat]}.pkl"
+
+def _tag(smooth_s: float) -> str:
+    return f"_s{int(round(smooth_s * 1000))}ms" if smooth_s else ""
+
+
+def out_dir(smooth_s: float = 0.0) -> Path:
+    return OUT / f"smooth_{int(round(smooth_s * 1000))}ms" if smooth_s else OUT
+
+
+def family_names(smooth_s: float = 0.0):
+    if not smooth_s:
+        return FAM_ENC, FAM_GEO
+    sfx = f" [sensitivity: Gaussian-smoothed counts, sigma {smooth_s:g} s]"
+    return FAM_ENC + sfx, FAM_GEO + sfx
+
+
+def family_notes(smooth_s: float = 0.0) -> Dict[str, str]:
+    enc, geo = family_names(smooth_s)
+    if not smooth_s:
+        return {enc: FAM_NOTES[FAM_ENC], geo: FAM_NOTES[FAM_GEO]}
+    pre = (f"Sensitivity re-run of the '{{}}' family: the 0.2 s spike counts are smoothed with a "
+           f"symmetric Gaussian, sigma {smooth_s:g} s ({smooth_s / DT:g} bins, truncated at 4 sigma, "
+           "normalised at the ends) before the sqrt and z-score. Design, test keys, seeds, folds and "
+           "nulls are those of the primary family. Declared 2026-12-08, before any smoothed result. ")
+    return {enc: pre.format(FAM_ENC) + FAM_NOTES[FAM_ENC], geo: pre.format(FAM_GEO) + FAM_NOTES[FAM_GEO]}
+
+
+def _cache(kind: str, rat: str, smooth_s: float = 0.0) -> Path:
+    tag = _tag(smooth_s) if kind == "fmresult" else ""
+    return CACHE / f"{kind}{tag}_{rat}_{ctn.MERGE[rat]}.pkl"
 
 
 def _grid(rat: str):
@@ -426,19 +459,25 @@ def keys_geometry(rats=RATS) -> List[str]:
     return out
 
 
-def stage_declare(declared_by="Misha Proskurin (via Claude)"):
+def stage_declare(declared_by="Misha Proskurin (via Claude)", smooth_s: float = 0.0):
     from analysis._common._stats_utils import fdr_resolution
     from database.lab_notebook import LabNotebook
     nb = LabNotebook()
-    for name, keys, n_null in ((FAM_ENC, keys_encoding(), N_SHIFT), (FAM_GEO, keys_geometry(), N_PERM)):
-        fam = nb.get_or_create_test_family(name, alpha=ALPHA, notes=FAM_NOTES[name])
+    enc_name, geo_name = family_names(smooth_s)
+    notes = family_notes(smooth_s)
+    when = ("declared 2026-12-08 before any smoothed result was computed" if smooth_s
+            else "declared 2026-12-07 before any neural data was read")
+    for name, keys, n_null in ((enc_name, keys_encoding(), N_SHIFT), (geo_name, keys_geometry(), N_PERM)):
+        fam = nb.get_or_create_test_family(name, alpha=ALPHA, notes=notes[name])
         den = nb.family_denominator(fam.id)
         if den.get("n_declared"):
             print(f"  family {fam.id} already declared ({den['n_declared']} tests)")
             continue
-        print(f"  fdr_resolution({len(keys)}, {n_null}) = {fdr_resolution(len(keys), n_null, ALPHA)}")
-        nb.declare_family_tests(fam.id, keys, declared_by=declared_by,
-                                notes="declared 2026-12-07 before any neural data was read")
+        res = fdr_resolution(len(keys), n_null, ALPHA)
+        print(f"  fdr_resolution({len(keys)}, {n_null}) = {res}")
+        if not res["resolvable"]:
+            raise RuntimeError(f"family {name!r} is not resolvable at {n_null} null draws")
+        nb.declare_family_tests(fam.id, keys, declared_by=declared_by, notes=when)
         print(f"  family {fam.id} ({name}): {len(keys)} tests")
 
 
@@ -446,13 +485,22 @@ def stage_declare(declared_by="Misha Proskurin (via Claude)"):
 # Stage: test
 # ---------------------------------------------------------------------------
 
-def neural(rat: str, D: dict):
+def neural(rat: str, D: dict, smooth_s: float = 0.0):
+    """sqrt, z-scored spike counts on the design grid, valid bins only.
+
+    ``smooth_s > 0`` smooths the 0.2 s counts with a Gaussian of that sigma *before* the
+    sqrt and z-score, over the whole recording grid (spikes exist in every bin; ``valid``
+    marks covariate coverage), and only then drops the invalid bins. Rates (and so the
+    rate strata) are always from the raw counts.
+    """
     L = ctn._load(rm._cache(rat))
     n = D["n_bins"]
     C = L["counts"][:n * SUB].reshape(n, SUB, -1).sum(1).astype(np.float64)
     if abs(L["t0"] - D["t0"]) > 1e-9:
         raise RuntimeError("grid mismatch")
     rates = C.sum(0) / (n * DT)
+    if smooth_s:
+        C = fc.gaussian_smooth(C, smooth_s / DT)
     Y = np.sqrt(C[D["valid"]])
     sd = Y.std(0)
     keep = sd > 0
@@ -460,11 +508,11 @@ def neural(rat: str, D: dict):
     return Y, rates[keep], np.flatnonzero(keep)
 
 
-def analyze(rat: str, n_shift=N_SHIFT, n_draw=N_DRAW, n_perm=N_PERM, seed=None) -> dict:
+def analyze(rat: str, n_shift=N_SHIFT, n_draw=N_DRAW, n_perm=N_PERM, seed=None, smooth_s: float = 0.0) -> dict:
     t_start = time.time()
     seed = 27000 + 100 * RATS.index(rat) if seed is None else seed
     D = ctn._load(_cache("fmdesign", rat))
-    Y, rates, unit_idx = neural(rat, D)
+    Y, rates, unit_idx = neural(rat, D, smooth_s)
     purge = int(round(PURGE_S / DT))
     enc = fc.Encoder(D["X"], Y, D["groups"], D["nuisance"], n_blocks=N_BLOCKS, purge=purge)
     names = list(D["groups"])
@@ -542,26 +590,39 @@ def analyze(rat: str, n_shift=N_SHIFT, n_draw=N_DRAW, n_perm=N_PERM, seed=None) 
             "params": {"dt": DT, "n_blocks": N_BLOCKS, "purge_s": PURGE_S, "n_shift": n_shift,
                        "min_shift_s": MIN_SHIFT_S, "n_draw": n_draw, "n_perm": n_perm,
                        "dim_frac": DIM_FRAC, "k_max": K_MAX, "alphas": list(fc.ALPHAS),
-                       "rate_strata": RATE_STRATA}}
+                       "rate_strata": RATE_STRATA, "smooth_sigma_s": float(smooth_s)}}
 
 
-def stage_test(rats, **kw):
+def stage_test(rats, smooth_s: float = 0.0, **kw):
+    if smooth_s:
+        _require_declared(smooth_s)
     for rat in rats:
-        p = _cache("fmresult", rat)
+        p = _cache("fmresult", rat, smooth_s)
         if p.exists():
             print(f"  {rat}: result cached")
             continue
-        ctn._save(analyze(rat, **kw), p)
+        ctn._save(analyze(rat, smooth_s=smooth_s, **kw), p)
+
+
+def _require_declared(smooth_s: float):
+    """Refuse a smoothed test run whose families have not been declared yet."""
+    from database.lab_notebook import LabNotebook
+    nb = LabNotebook()
+    notes = family_notes(smooth_s)
+    for name in family_names(smooth_s):
+        fam = nb.get_or_create_test_family(name, alpha=ALPHA, notes=notes[name])
+        if not nb.family_denominator(fam.id).get("n_declared"):
+            raise RuntimeError(f"declare first: --stage declare --smooth-s {smooth_s:g}")
 
 
 # ---------------------------------------------------------------------------
 # Stage: summarize / log
 # ---------------------------------------------------------------------------
 
-def stage_summarize(rats=RATS):
+def stage_summarize(rats=RATS, smooth_s: float = 0.0):
     from analysis._common._stats_utils import benjamini_hochberg
     from database.lab_notebook import LabNotebook
-    res = [ctn._load(_cache("fmresult", r)) for r in rats if _cache("fmresult", r).exists()]
+    res = [ctn._load(_cache("fmresult", r, smooth_s)) for r in rats if _cache("fmresult", r, smooth_s).exists()]
     if not res:
         return
     nb = LabNotebook()
@@ -574,8 +635,10 @@ def stage_summarize(rats=RATS):
     geo["key"] = "overlap:" + geo.rat + ":" + geo.a + "|" + geo.b
     sha["key"] = "sharing:" + sha.rat + ":" + sha.a + "|" + sha.b
     spe["key"] = "special:" + spe.rat
-    for name, parts in ((FAM_ENC, [enc]), (FAM_GEO, [geo, sha, spe])):
-        fam = nb.get_or_create_test_family(name, alpha=ALPHA, notes=FAM_NOTES[name])
+    enc_name, geo_name = family_names(smooth_s)
+    notes = family_notes(smooth_s)
+    for name, parts in ((enc_name, [enc]), (geo_name, [geo, sha, spe])):
+        fam = nb.get_or_create_test_family(name, alpha=ALPHA, notes=notes[name])
         declared = [t.test_key for t in nb.family_tests(fam.id)]
         p, refs = [], []
         for pi, df in enumerate(parts):
@@ -590,29 +653,33 @@ def stage_summarize(rats=RATS):
             parts[pi].loc[i, "q_family"] = qq
         print(f"  family {fam.id}: {p.size} of {len(declared)} declared tests have results; "
               f"{int((q < ALPHA).sum())} at q < {ALPHA}")
-    OUT.mkdir(parents=True, exist_ok=True)
-    enc.to_csv(OUT / "encoding.csv", index=False)
-    geo.to_csv(OUT / "overlap.csv", index=False)
-    sha.to_csv(OUT / "sharing.csv", index=False)
-    spe.to_csv(OUT / "specialisation.csv", index=False)
-    cei.to_csv(OUT / "ceilings.csv", index=False)
-    pd.concat([r["units"] for r in res]).to_csv(OUT / "units.csv", index=False)
-    print(f"  CSVs in {OUT}")
+    out = out_dir(smooth_s)
+    out.mkdir(parents=True, exist_ok=True)
+    enc.to_csv(out / "encoding.csv", index=False)
+    geo.to_csv(out / "overlap.csv", index=False)
+    sha.to_csv(out / "sharing.csv", index=False)
+    spe.to_csv(out / "specialisation.csv", index=False)
+    cei.to_csv(out / "ceilings.csv", index=False)
+    pd.concat([r["units"] for r in res]).to_csv(out / "units.csv", index=False)
+    print(f"  CSVs in {out}")
 
 
-def stage_log(rats=RATS):
+def stage_log(rats=RATS, smooth_s: float = 0.0):
     from database.dataset_fingerprint import fingerprint_session
     from database.lab_notebook import LabNotebook
     from ingestion.data_paths import DataStorageManager
     nb = LabNotebook()
-    fe = nb.get_or_create_test_family(FAM_ENC, alpha=ALPHA, notes=FAM_NOTES[FAM_ENC])
-    fg = nb.get_or_create_test_family(FAM_GEO, alpha=ALPHA, notes=FAM_NOTES[FAM_GEO])
-    enc = pd.read_csv(OUT / "encoding.csv")
-    geo, sha, spe = (pd.read_csv(OUT / f) for f in ("overlap.csv", "sharing.csv", "specialisation.csv"))
+    enc_name, geo_name = family_names(smooth_s)
+    notes = family_notes(smooth_s)
+    fe = nb.get_or_create_test_family(enc_name, alpha=ALPHA, notes=notes[enc_name])
+    fg = nb.get_or_create_test_family(geo_name, alpha=ALPHA, notes=notes[geo_name])
+    out = out_dir(smooth_s)
+    enc = pd.read_csv(out / "encoding.csv")
+    geo, sha, spe = (pd.read_csv(out / f) for f in ("overlap.csv", "sharing.csv", "specialisation.csv"))
     for rat in rats:
-        if not _cache("fmresult", rat).exists():
+        if not _cache("fmresult", rat, smooth_s).exists():
             continue
-        r = ctn._load(_cache("fmresult", rat))
+        r = ctn._load(_cache("fmresult", rat, smooth_s))
         rec = ctn.MERGE[rat]
         dsm = DataStorageManager(rat.removeprefix("rat"), rec, config_path=ctn.CONFIG[ctn.COHORT[rat]])
         fp = fingerprint_session(kilosort_path=dsm.get_kilosort_path())[0] or ""
@@ -640,6 +707,9 @@ def main(argv=None) -> int:
     ap.add_argument("--n-draw", type=int, default=N_DRAW)
     ap.add_argument("--n-perm", type=int, default=N_PERM)
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--smooth-s", type=float, default=0.0,
+                    help="Gaussian sigma (s) on the 0.2 s counts before sqrt/z-score; 0 = the primary run. "
+                         f"Declared sensitivity widths: {SMOOTH_SIGMAS_S}")
     args = ap.parse_args(argv)
     import torch
     torch.set_num_threads(args.threads)
@@ -649,14 +719,17 @@ def main(argv=None) -> int:
         stage_load(rats, args.refresh)
     elif args.stage == "design":
         stage_design(rats, args.refresh)
-    elif args.stage == "declare":
-        stage_declare()
+    sm = args.smooth_s
+    if sm and not any(abs(sm - s) < 1e-9 for s in SMOOTH_SIGMAS_S):
+        ap.error(f"--smooth-s {sm} is not one of the declared widths {SMOOTH_SIGMAS_S}")
+    if args.stage == "declare":
+        stage_declare(smooth_s=sm)
     elif args.stage == "test":
-        stage_test(rats, n_shift=args.n_shift, n_draw=args.n_draw, n_perm=args.n_perm)
+        stage_test(rats, smooth_s=sm, n_shift=args.n_shift, n_draw=args.n_draw, n_perm=args.n_perm)
     elif args.stage == "summarize":
-        stage_summarize(rats)
+        stage_summarize(rats, smooth_s=sm)
     elif args.stage == "log":
-        stage_log(rats)
+        stage_log(rats, smooth_s=sm)
     return 0
 
 

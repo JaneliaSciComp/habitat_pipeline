@@ -122,6 +122,22 @@ def lagged(M: np.ndarray, lags: Sequence[int]) -> np.ndarray:
     return out
 
 
+def gaussian_smooth(C: np.ndarray, sigma_bins: float, truncate: float = 4.0) -> np.ndarray:
+    """Smooth ``C`` (bins x units) along time with a symmetric Gaussian of ``sigma_bins``.
+
+    Normalised at the ends (each output bin divides by the kernel mass inside the
+    array), so a constant stays constant and the edges are not pulled toward zero.
+    ``sigma_bins <= 0`` returns a float copy.
+    """
+    C = np.asarray(C, np.float64)
+    if sigma_bins <= 0:
+        return C.copy()
+    from scipy.ndimage import gaussian_filter1d
+    num = gaussian_filter1d(C, sigma_bins, axis=0, mode="constant", cval=0.0, truncate=truncate)
+    den = gaussian_filter1d(np.ones(C.shape[0]), sigma_bins, mode="constant", cval=0.0, truncate=truncate)
+    return num / den.reshape((-1,) + (1,) * (C.ndim - 1))
+
+
 def rolling_nanmedian(v: np.ndarray, w: int) -> np.ndarray:
     import pandas as pd
     return pd.Series(v).rolling(w, center=True, min_periods=max(1, w // 4)).median().to_numpy()

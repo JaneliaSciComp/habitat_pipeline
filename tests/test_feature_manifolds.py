@@ -183,3 +183,38 @@ class TestBases:
         v = np.arange(10.0)
         L = fc.lagged(v, (-1, 0, 1))
         assert L[5, 0] == 6 and L[5, 1] == 5 and L[5, 2] == 4
+
+
+# --- smoothing sensitivity (σ on the binned counts, before sqrt / z-score)
+
+def test_gaussian_smooth_matches_kernel_and_keeps_constants():
+    from scipy.ndimage import gaussian_filter1d
+    rng = np.random.default_rng(0)
+    C = rng.poisson(2.0, (400, 3)).astype(float)
+    S = fc.gaussian_smooth(C, 2.5)
+    mid = slice(20, -20)                       # beyond 4 sigma of either end: plain convolution
+    np.testing.assert_allclose(S[mid], gaussian_filter1d(C, 2.5, axis=0, mode="constant")[mid])
+    np.testing.assert_allclose(fc.gaussian_smooth(np.full((50, 2), 3.0), 2.5), 3.0)   # ends not pulled to 0
+    np.testing.assert_allclose(fc.gaussian_smooth(C, 0), C)
+    assert S[mid].var(0).max() < C.var(0).min()       # it does smooth
+    assert np.isclose(S.sum(), C.sum(), rtol=0.02)
+
+
+def test_gaussian_smooth_is_symmetric_in_time():
+    C = np.zeros((101, 1))
+    C[50] = 1.0
+    S = fc.gaussian_smooth(C, 1.25)[:, 0]
+    np.testing.assert_allclose(S, S[::-1])
+    assert S.argmax() == 50
+
+
+def test_run_smoothing_bookkeeping_is_separate_from_primary():
+    from analysis.feature_manifolds import run_feature_manifolds as r
+    assert r.family_names(0) == (r.FAM_ENC, r.FAM_GEO)
+    e25, g25 = r.family_names(0.25)
+    e50, g50 = r.family_names(0.5)
+    assert len({r.FAM_ENC, r.FAM_GEO, e25, g25, e50, g50}) == 6
+    assert r.out_dir(0) == r.OUT and r.out_dir(0.25) != r.out_dir(0.5)
+    rat = r.RATS[0]
+    assert r._cache("fmresult", rat, 0.25) != r._cache("fmresult", rat, 0)
+    assert r._cache("fmdesign", rat, 0.25) == r._cache("fmdesign", rat)       # the design is shared

@@ -67,22 +67,18 @@ TABLE_TITLES = {
     "feral": "FERAL<br>chunks",
     "feral_events": "FERAL<br>events",
     "top_feral": "Top FERAL<br>(reciprocal)",
+    "ephys_h": "Ephys<br>hours",
+    "animals": "Animals",
     "scored": "Scored<br>chunks",
     "events": "Scored<br>events",
-    "top_events": "Top<br>scored",
-    "loadable": "Load-<br>able",
-    "broken": "Broken<br>chunks",
-    "ephys_h": "Ephys<br>hours",
-    "ready": "Ready<br>for",
-    "animals": "Animals",
 }
 
 #: Narrow fixed widths (px); titles wrap onto two lines via TABLE_CSS.
 TABLE_WIDTHS = {
     "date": 92, "start": 58, "block": 58, "ephys_animals": 58, "good_neurons": 58,
     "video": 62, "tracked": 66, "feral": 62, "feral_events": 66, "top_feral": 170,
-    "scored": 62, "events": 62, "top_events": 150,
-    "loadable": 58, "broken": 62, "ephys_h": 58, "ready": 150, "animals": 170,
+    "scored": 62, "events": 62,
+    "ephys_h": 58, "animals": 170,
 }
 
 TABLE_CSS = """
@@ -110,11 +106,6 @@ def _hours(epoch, midnight: float):
 
 def _fmt_clock(epoch: float) -> str:
     return datetime.fromtimestamp(epoch).strftime("%H:%M:%S")
-
-
-def _flag_low(column: pd.Series, limit: float):
-    return ["color: #e53e3e; font-weight: bold" if pd.notna(v) and v < limit else ""
-            for v in column]
 
 
 def _status_reason(animal: Mapping[str, Any]) -> str:
@@ -159,7 +150,6 @@ class SessionBrowser:
             stylesheets=[TABLE_CSS],
             header_filters={
                 "date": {"type": "input", "func": "like", "placeholder": "filter"},
-                "ready": {"type": "input", "func": "like", "placeholder": "filter"},
                 "animals": {"type": "input", "func": "like", "placeholder": "rat…"},
             },
             sizing_mode="stretch_both",
@@ -169,9 +159,13 @@ class SessionBrowser:
             pn.pane.Alert("Select a session on the left.", alert_type="info"),
             sizing_mode="stretch_width",
         )
-        self.animal_sel = pn.widgets.Select(name="Animal", options=[], width=200)
+        self.animal_sel = pn.widgets.Select(name="Animal", options=[], width=200,
+                                            margin=(5, 10))
+        # align="end" bottom-aligns the button with the Select's input box (the
+        # Select is taller by its label).
         self.explore_btn = pn.widgets.Button(name="Explore session ▶", button_type="primary",
-                                             width=200, disabled=True)
+                                             width=200, disabled=True, align="end",
+                                             margin=(5, 10))
         self.track_btn = pn.widgets.Button(name="Compute per-animal tracking coverage",
                                            button_type="light", width=300)
 
@@ -186,7 +180,7 @@ class SessionBrowser:
 
         self.view = pn.Row(
             pn.Column(self.table, sizing_mode="stretch_both", min_width=480),
-            pn.Column(self.detail, width=700),
+            pn.Column(self.detail, width=1000),
             sizing_mode="stretch_both",
         )
         self.sidebar = pn.Column(
@@ -234,7 +228,6 @@ class SessionBrowser:
         df = index["table"]
         self.table.value = df[[c for c in TABLE_TITLES if c in df.columns]] \
             if not df.empty else pd.DataFrame(columns=list(TABLE_TITLES))
-        self.table.style.apply(_flag_low, subset=["loadable"], limit=1)
         self.table.loading = False
 
         built = index.get("meta", {}).get("built_at")
@@ -312,8 +305,9 @@ class SessionBrowser:
         where = ("video outside every ephys block" if video_only else
                  f"block {det['block_index'] + 1} of {det['n_blocks']}"
                  f"{' (primary)' if det['is_primary'] else ''}")
+        title = pn.pane.Markdown(f"### {rid}", sizing_mode="stretch_width",
+                                 margin=(5, 10, 0, 10))
         header = pn.pane.Markdown(
-            f"### {rid}\n"
             f"{row['date']} · {where} · {span}<br>"
             f"**{row['video']}** video chunks · **{row['tracked']}** tracked · "
             + (f"**{row['feral']}** FERAL-annotated · " if det.get("has_feral") else "")
@@ -374,11 +368,12 @@ class SessionBrowser:
         )
 
         self.detail[:] = [
+            title,
+            pn.Row(self.animal_sel, self.explore_btn, margin=0),
             header,
             timeline,
             *track_note,
             pn.Row(neurons, events_md, sizing_mode="stretch_width"),
-            pn.Row(self.animal_sel, self.explore_btn, align="end"),
             chunk_card,
         ]
 

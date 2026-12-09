@@ -24,9 +24,12 @@ cached and on the record.
 
 What the legend has to say, because the panels do not:
 
-* Panels c and e each show the one rat of five that passes its test (q = .005
-  across the five rats of the declared family; the panels carry "1 of 5 rats
-  passes"). The other four rats are in version 2, panels c and f. Panel e's
+* Rescored cohort-9 events (2026-12-08; families 34 and 35 supersede 12 and 15):
+  panel c's rat 4679 is one of two rats that pass (with rat 5675, q = .030 each), and
+  panel e's rat 631 one of three (with rats 4679 and 4678; q = .002, .002, .003).
+  Misha kept one rat per panel and the panels carry the count (2026-12-09). Before the
+  rescoring each was the only rat to pass, at q = .005. The other rats are in version 2,
+  panels c and f. Panel e's
   family was declared after an exploratory run on rat 631 had been seen. Panel e
   pools every partner and has no position control.
 * Panels a, b, d and g use the published scheme (shuffled folds, free label
@@ -35,7 +38,8 @@ What the legend has to say, because the panels do not:
 * Panel f covers cohort 7 only: cohort 9 has no tracking. Filled points are the
   encounters matched on position and speed (rat 630: 5 pairs, too few to test).
 * Panels b, d and g pool cells over rats; significance is q < 0.05 within each rat.
-  All 8 cells significant for both partner and group are rat 631's.
+  Of the 21 cells significant for both partner and group, 8 are rat 631's, 2 rat
+  4679's and 11 rat 5675's (rescored cohort-9 events, 2026-12-08).
 * Panel a's cells are chosen for illustration (``make_figure3_v2.EXAMPLES``).
 
     python scripts/paper/fig34_data.py              # once, reads the share
@@ -132,8 +136,7 @@ def _pooled_cells(fig, spec, cells: dict, xlabel: str, expected: dict, legend: b
 
 def panel_partner_cells(fig, spec) -> None:
     _pooled_cells(fig, spec, partner_cells(), "Balanced accuracy, two partners",
-                  {"rat631": (21, 149), "rat630": (5, 114), "rat4679": (36, 576),
-                   "rat4678": (0, 389), "rat5675": (0, 518)}, legend=True)
+                  f3.PARTNER_SIG, legend=True)
 
 
 def panel_group_cells(fig, spec) -> None:
@@ -145,19 +148,23 @@ def panel_group_cells(fig, spec) -> None:
 # c, f  population decoding around onset: one rat each, the controlled test of version 2
 # --------------------------------------------------------------------------
 def _one_time_course(fig, spec, animal: str, stem: str, family: str, suffix: str, title: str,
-                     marked: int, q_expected: float, labels: dict | None) -> None:
+                     marked: int, q_expected: float, labels: dict | None,
+                     passing_expected: list) -> None:
     """One rat's observed balanced accuracy against its 15-min block-shuffle null.
 
     The cached result of ``run_controls.py time`` / ``grouptime`` (time-contiguous folds,
-    block shuffle, max-statistic over windows). The rat shown is the only one of the five in
-    its declared family to pass Benjamini-Hochberg across rats, and the panel says so.
+    block shuffle, max-statistic over windows). The rat shown passes Benjamini-Hochberg
+    across the five rats of its declared family; the panel says how many of the five pass.
+    (Until 2026-12-08 it was the only one; on the rescored cohort-9 events it is not, and
+    Misha chose to keep one rat per panel and correct the count, 2026-12-09.)
     """
     session = {a: s for a, s, _ in TARGETS}[animal]
     fam = f3._ctrl(family)
     _expect(f"{family}: tests in the declared family", fam["n_tests_for_correction"],
             len(TARGETS))
     passing = sorted(k.split("|")[0] for k, v in fam["per_test"].items() if v["significant"])
-    _expect(f"{family}: rats passing across the family", passing, [animal])
+    _expect(f"{family}: rats passing across the family", passing, passing_expected)
+    _expect(f"{family}: the rat shown passes", animal in passing, True)
     test = fam["per_test"][f"{animal}|{session}|{suffix}"]
     _expect(f"{animal} {suffix}: q across the five rats", round(test["q_value"], 3), q_expected)
     r = f3._ctrl(f"{stem}_{animal}_{session}")
@@ -183,7 +190,8 @@ def _one_time_course(fig, spec, animal: str, stem: str, family: str, suffix: str
     cc = r["class_counts"]
     _title(ax, title.format(**{k.split()[0]: v for k, v in cc.items()},
                             counts=" v ".join(str(v) for v in sorted(cc.values(), reverse=True))))
-    ax.text(0.985, 0.03, f"1 of {len(TARGETS)} rats passes; q = {f3.v2._p_text(test['q_value'])}",
+    n_pass = f"{len(passing)} of {len(TARGETS)} rats " + ("passes" if len(passing) == 1 else "pass")
+    ax.text(0.985, 0.03, f"{n_pass}; q = {f3.v2._p_text(test['q_value'])}",
             transform=ax.transAxes, ha="right", va="bottom", fontsize=SMALL_PT, color="#555555")
     # direct labels instead of a legend row: the panel is too narrow for one
     ax.text(float(t[sig][0]) - 0.125, 99.5, "corrected p < .05", color=SIG, fontsize=SMALL_PT,
@@ -197,14 +205,15 @@ def _one_time_course(fig, spec, animal: str, stem: str, family: str, suffix: str
 
 def panel_partner_time(fig, spec) -> None:
     _one_time_course(fig, spec, "rat4679", "time", "family_time", "time_resolved",
-                     "Rat 4679 · partners, {counts}", marked=15, q_expected=0.005,
-                     labels={"observed": (-3.05, 71.5), "null": (0.25, 58.5)})
+                     "Rat 4679 · partners, {counts}", marked=6, q_expected=0.03,
+                     passing_expected=["rat4679", "rat5675"],
+                     labels={"observed": (-3.05, 71.5), "null": (0.25, 37.0)})   # below the band
 
 
 def panel_group_time(fig, spec) -> None:
     _one_time_course(fig, spec, "rat631", "grouptime", "family_grouptime", "group_time_resolved",
-                     "Rat 631 · own {own} v other {other}", marked=8, q_expected=0.005,
-                     labels=None)
+                     "Rat 631 · own {own} v other {other}", marked=8, q_expected=0.002,
+                     labels=None, passing_expected=["rat4678", "rat4679", "rat631"])
 
 
 # --------------------------------------------------------------------------
@@ -228,9 +237,9 @@ def panel_partner_v_group(fig, spec) -> None:
     s_p, s_g = np.concatenate(sps), np.concatenate(sgs)
     counts = (int((s_p & ~s_g).sum()), int((~s_p & s_g).sum()), int((s_p & s_g).sum()),
               int((~s_p & ~s_g).sum()))
-    _expect("cells: partner only, group only, both, neither", counts, (54, 38, 8, 1646))
+    _expect("cells: partner only, group only, both, neither", counts, (128, 69, 21, 1528))
     _expect("cells significant for both, per rat", both_by_rat,
-            {"rat631": 8, "rat630": 0, "rat4679": 0, "rat4678": 0, "rat5675": 0})
+            {"rat631": 8, "rat630": 0, "rat4679": 2, "rat4678": 0, "rat5675": 11})
     ax = fig.add_subplot(spec)
     _open(ax)
     for sel, color, z in ((~s_p & ~s_g, NULL, 1), (s_p & ~s_g, SIG, 2), (~s_p & s_g, BLUE, 2),

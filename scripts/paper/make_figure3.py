@@ -234,8 +234,11 @@ def panel_e(fig, spec) -> None:
 # --------------------------------------------------------------------------
 # f  per-cell partner decoding, every rat
 # --------------------------------------------------------------------------
-def panel_f(fig, spec) -> None:
-    facts = _facts()
+def panel_f(fig, spec, expected: dict | None = None) -> None:
+    """``expected``: per rat, (significant, tested) to check against; default the poster's
+    facts.json (version 1). Figure 3 version 2 passes its own (cohort-9 rescoring, 2026-12-08).
+    """
+    facts = _facts() if expected is None else None
     fdr = refined_fdr()
     gs = spec.subgridspec(1, 6, wspace=0.55)
     bins = np.arange(0.2, 0.9001, 0.025)
@@ -245,9 +248,13 @@ def panel_f(fig, spec) -> None:
         cells = decode_cache(animal, session)["cell_results"]
         bal = np.array([cells[c]["balanced_accuracy"] for c in d.index], float)
         sig = d.significant.to_numpy(bool)
-        pr = facts["per_rat"][animal]
+        if expected is None:
+            pr = facts["per_rat"][animal]
+            want = (pr["n_sig"], pr["n_cells"])
+        else:
+            want = expected[animal]
         _expect(f"{animal} significant cells / cells tested", (int(sig.sum()), int(sig.size)),
-                (pr["n_sig"], pr["n_cells"]))
+                want)
         ax = fig.add_subplot(gs[k])
         _open(ax)
         ax.hist([bal[sig], bal[~sig]], bins=bins, stacked=True, color=[SIG, NULL])

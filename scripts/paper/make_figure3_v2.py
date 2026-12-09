@@ -19,6 +19,12 @@ and 5675 (cohort 9, 20260929).
 Panel f was added on 2026-12-01 (Misha), which moved the cell-by-cell comparison from f to g
 and narrowed panel e (its fraction-significant axis is gone; the counts are in the titles).
 
+Rerun 2026-12-08 on the rescored cohort-9 merge-day events (20260929_behavior_event_df.csv,
+409 -> 944 rows, md5 d0fb5b60; Misha). Panels c and f now read notebook families 34 and 35,
+which supersede 12 and 15; the cohort-7 tests in them reproduce exactly. Every cohort-9
+number in a, b, c, e, f and g moved; the cohort-7 ones did not. The values the figure was
+first written for are in git history and in results/paper/data/controls/superseded_20261208/.
+
 What the legend has to say, because the panels do not:
 
 * Panels a, b, e and g use the published scheme (shuffled folds, free label
@@ -30,8 +36,11 @@ What the legend has to say, because the panels do not:
   family. Rats 4678 and 5675 were added to panel c's family on 2026-12-01, after
   the first three results were known. Panel f's family was declared after an
   exploratory run of the same test on rat 631 had been seen, so its rat 631
-  result is not a prediction. In panel f rat 5675 has one window (0.5 s) that
-  passes within the rat (p = .037) and is not marked (q = .09 across rats).
+  result is not a prediction. Both families were rerun on the rescored cohort-9
+  events (2026-12-08) after the old-scoring results were known, with settings
+  unchanged. In panel c rat 4678 has one window (1.5 s) that passes within the
+  rat (p = .034) and is not marked (q = .057 across rats). In panel f rat 4678's
+  marked windows include one before onset (-0.75 s, p = .016).
 * Panel f pools every partner; it has no position control, and about two thirds
   of rat 631's own-group encounters are with its two most frequent partners.
 * Panel d covers cohort 7 only: cohort 9 has no tracking.
@@ -74,16 +83,22 @@ APT_FRAME = (4500, 2050)           # px; the tracking video the ladder's positio
 # and second half of the session, with the two partners' rates before onset (-3 to 0 s) close.
 # The three were then picked by eye from a contact sheet, at most two per rat. Rat 630's five
 # cells all differ between partners before onset, so none is shown.
+# The choice was made on the old cohort-9 scoring (409 rows). On the rescored events (2026-12-08)
+# rat 4679 unit 760 is still FDR-significant (q = .010) but its AUC fell from 0.87 to 0.73; it is
+# kept, not re-picked (re-picking is Misha's call).
 EXAMPLES = [("rat631", 1119), ("rat631", 669), ("rat4679", 760)]
-EXAMPLE_AUC = [0.67, 0.73, 0.87]   # preferred partner against the other, rate in 0-1.5 s
+EXAMPLE_AUC = [0.67, 0.73, 0.73]   # preferred partner against the other, rate in 0-1.5 s
 
 # recording behind each rat's housing-group decode (plot_all_sessions_accuracy.py)
 GROUP_RECORDING = {"rat631": ("20251216_094334", None), "rat630": ("20251216_094334", None),
                    "rat4679": ("20260929_095542", "config/cohort9_paths.json"),
                    "rat4678": ("20260929_095542", "config/cohort9_paths.json"),
                    "rat5675": ("20260929_095542", "config/cohort9_paths.json")}
-GROUP_SIG = {"rat631": (23, 149), "rat630": (0, 114), "rat4679": (0, 576), "rat4678": (0, 389),
-             "rat5675": (23, 518)}
+GROUP_SIG = {"rat631": (23, 149), "rat630": (0, 114), "rat4679": (17, 576), "rat4678": (0, 389),
+             "rat5675": (50, 518)}
+# panel b: partner-significant cells / cells tested (refined_fdr_opponent.csv, 2026-12-08)
+PARTNER_SIG = {"rat631": (21, 149), "rat630": (5, 114), "rat4679": (88, 576), "rat4678": (4, 389),
+               "rat5675": (31, 518)}
 
 
 def _top2(animal: str):
@@ -185,11 +200,12 @@ def panel_c(fig, spec) -> None:
     n_sig, n_within, q = _time_course(fig, spec, "time", "family_time", "time_resolved", None,
                                       "Decoding (% bal. acc.)")
     _expect("partner time course: windows marked", n_sig,
-            {"rat631": 0, "rat630": 0, "rat4679": 15, "rat4678": 0, "rat5675": 0})
-    _expect("partner time course: windows passing within the rat", n_within, n_sig)
+            {"rat631": 0, "rat630": 0, "rat4679": 6, "rat4678": 0, "rat5675": 1})
+    _expect("partner time course: windows passing within the rat", n_within,
+            {"rat631": 0, "rat630": 0, "rat4679": 6, "rat4678": 1, "rat5675": 1})
     _expect("partner time course: q across the five rats", q,
-            {"rat631": 0.714, "rat630": 0.142, "rat4679": 0.005, "rat4678": 0.142,
-             "rat5675": 0.142})
+            {"rat631": 0.714, "rat630": 0.106, "rat4679": 0.03, "rat4678": 0.057,
+             "rat5675": 0.03})
     box = spec.get_position(fig)
     h_in = fig.get_size_inches()[1]
     handles = [Line2D([], [], color=BLACK, lw=0.9, label="observed"),
@@ -370,12 +386,11 @@ def panel_f(fig, spec) -> None:
                                       "group_time_resolved", ("own group", "other group"),
                                       "Decoding (% bal. acc.)")
     _expect("group time course: windows marked", n_sig,
-            {"rat631": 8, "rat630": 0, "rat4679": 0, "rat4678": 0, "rat5675": 0})
-    _expect("group time course: windows passing within the rat", n_within,
-            {"rat631": 8, "rat630": 0, "rat4679": 0, "rat4678": 0, "rat5675": 1})
+            {"rat631": 8, "rat630": 0, "rat4679": 13, "rat4678": 5, "rat5675": 0})
+    _expect("group time course: windows passing within the rat", n_within, n_sig)
     _expect("group time course: q across the five rats", q,
-            {"rat631": 0.005, "rat630": 0.123, "rat4679": 0.323, "rat4678": 0.923,
-             "rat5675": 0.092})
+            {"rat631": 0.002, "rat630": 0.092, "rat4679": 0.002, "rat4678": 0.003,
+             "rat5675": 0.117})
     box = spec.get_position(fig)
     fig.text(box.x0, box.y1 + sp.mm_to_in(4.2) / fig.get_size_inches()[1],
              "encounters: own v other group", ha="left", va="bottom",
@@ -433,7 +448,8 @@ def panel_g(fig, spec) -> None:
                 fontsize=SMALL_PT)
         note = f"both: {both}"
         if p is not None:
-            note += f"\nchance: {chance:.1f}\np = {v2._p_text(p)}"
+            note += f"\nchance: {chance:.1f}\n" + ("p < .001" if p < 0.001
+                                                    else f"p = {v2._p_text(p)}")
         ax.text(0.99, 0.03, note, transform=ax.transAxes, ha="right", va="bottom",
                 fontsize=SMALL_PT, linespacing=1.1)
         if k:
@@ -448,8 +464,8 @@ def panel_g(fig, spec) -> None:
     axes[0].set_yticks([40, 50, 60, 70])
     _expect("cells significant for partner, for group, for both; chance; hypergeometric p", facts,
             {"rat631": (21, 23, 8, 3.2, 0.005), "rat630": (5, 0, 0, 0.0, None),
-             "rat4679": (36, 0, 0, 0.0, None), "rat4678": (0, 0, 0, 0.0, None),
-             "rat5675": (0, 23, 0, 0.0, None)})
+             "rat4679": (88, 17, 2, 2.6, 0.762), "rat4678": (4, 0, 0, 0.0, None),
+             "rat5675": (31, 50, 11, 3.0, 0.0)})          # rat 5675: p = 4.4e-05
     ax = fig.add_subplot(gs[5])
     ax.axis("off")
     handles = [Line2D([], [], ls="", marker="o", ms=2.6, color=c, label=lab)
@@ -460,7 +476,7 @@ def panel_g(fig, spec) -> None:
               title_fontsize=TICK_PT, alignment="left")
 
 
-PANELS = {"a": panel_a, "b": panel_partner_cells, "c": panel_c, "d": panel_d, "e": panel_e,
+PANELS = {"a": panel_a, "b": lambda fig, spec: panel_partner_cells(fig, spec, PARTNER_SIG), "c": panel_c, "d": panel_d, "e": panel_e,
           "f": panel_f, "g": panel_g}
 
 

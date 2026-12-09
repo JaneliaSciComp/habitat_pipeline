@@ -53,7 +53,13 @@ BASELINE = (-2.0, -1.0)
 N_SPLITS = 5
 MIN_EVENTS_FERAL = 20          # per partner, fixed before any FERAL run of this module
 T_CENTERS = np.round(np.arange(-3.0, 4.0001, 0.25), 2)
-WIN_S = 0.5
+WIN_S = 0.5                    # set by --win_s; the families above were all run at 0.5 s
+# 2026-12-09: Misha asked for 1 s windows (same 0.25 s step, still centred) for Figure 3 v4,
+# panels d and f, after every 0.5 s result was known. ``--win_s`` other than 0.5 writes its own
+# caches (``WIN_TAG``) and declares its own families; it supersedes nothing.
+WIN_TAG = ""
+WIN_NOTE = ""
+WIN_DECLARED_BY = "Misha Proskurin (1 s windows requested 2026-12-09; entered by Claude)"
 HELD_OUT_DAYS = ("20251212", "20251215", "20251219", "20251222")   # reserved 2026-11-30
 
 # (animal, session, config) - the three rats with identity cells in the published run
@@ -67,6 +73,17 @@ HAS_TRACKING = {"rat631", "rat630"}
 TIME_EXTRA = [("rat4678", "20260929", "config/cohort9_paths.json"),
               ("rat5675", "20260929", "config/cohort9_paths.json")]
 MIN_EVENTS_GROUP = 10          # per class (own / other group), fixed before the grouptime stage ran
+# 2026-12-08: the cohort-9 merge-day scoring was replaced (20260929_behavior_event_df.csv,
+# 409 -> 944 rows, md5 d0fb5b60). The time and grouptime families are re-declared under new
+# names, run again for all five rats with unchanged settings, and the families they replace
+# are marked superseded in the notebook (Misha, 2026-12-08). The cohort-7 tests are rerun too
+# (same data, same seeds), so each new family is complete on its own.
+RESCORED = " [rerun on rescored cohort-9 events, 2026-12-08]"
+SUPERSEDES = {"time": 12, "grouptime": 15}
+RESCORE_REASON = ("cohort-9 merge-day scoring replaced 2026-12-08 (20260929_behavior_event_df.csv "
+                  "409 -> 944 rows, md5 d0fb5b60); all five tests rerun with unchanged settings "
+                  "(Misha, 2026-12-08)")
+RESCORE_DECLARED_BY = "Misha Proskurin (rerun requested 2026-12-08; entered by Claude)"
 
 
 # --------------------------------------------------------------------------
@@ -109,6 +126,32 @@ def _declare(name: str, keys: list[str], notes: str | None = None,
         nb.declare_family_tests(fam.id, keys, declared_by=declared_by)
         print(f"declared family {fam.id} '{name}': {len(keys)} tests", flush=True)
     return fam.id
+
+
+def _win_notes(window_family: str) -> str:
+    """Notes for a family run at a window other than the declared 0.5 s."""
+    if not WIN_TAG:
+        return ""
+    return (f" WINDOW CHANGED AFTER THE RESULTS WERE KNOWN: width {WIN_S} s instead of 0.5 s "
+            f"(same centres and 0.25 s step, still centred), requested by Misha 2026-12-09 for "
+            f"Figure 3 v4 panels d and f after every 0.5 s result ({window_family}) had been "
+            "seen. The max-statistic over windows does not cover a window chosen after seeing "
+            f"the curve (identity_controls.time_resolved_population_test); {window_family} "
+            "stands and is not superseded.")
+
+
+def _supersede(stage: str, new_family_id: int) -> None:
+    """Mark the family this stage's family replaces as superseded (once)."""
+    from database.lab_notebook import TestFamily
+    old = SUPERSEDES.get(stage)
+    if old is None or old == new_family_id:
+        return
+    nb = _notebook()
+    with nb.get_db_session() as db:
+        done = db.get(TestFamily, old).superseded_by_id is not None
+    if not done:
+        nb.supersede_family(old, new_family_id, reason=RESCORE_REASON, actor=RESCORE_DECLARED_BY)
+        print(f"family {old} marked superseded by {new_family_id}", flush=True)
 
 
 def _save_family(name: str, family_id: int) -> None:
@@ -275,12 +318,20 @@ def stage_ladder(refresh: bool) -> None:
 def stage_time(refresh: bool) -> None:
     from analysis.identity_controls import identity_controls as ic
     from analysis.identity_controls.run_identity_controls import load_identity_session
-    fam = _declare("paper fig v2, panel f: time-resolved population identity decoding",
-                   [f"{a}|{s}|time_resolved" for a, s, _ in LADDER],
+    targets = LADDER + TIME_EXTRA
+    fam = _declare("paper fig v2, panel f: time-resolved population identity decoding" + RESCORED
+                   + WIN_NOTE,
+                   [f"{a}|{s}|time_resolved" for a, s, _ in targets],
                    notes="One test per rat: smallest max-statistic-corrected p over windows "
                          f"(centres {T_CENTERS[0]}..{T_CENTERS[-1]} s, width {WIN_S} s), "
-                         "time-contiguous folds, 15-min block label shuffle.")
-    targets = LADDER + TIME_EXTRA
+                         "time-contiguous folds, 15-min block label shuffle. Rerun of family "
+                         "12 with the same five tests; there the first three (rats 631, 630, "
+                         "4679) were declared 2026-11-30 and rats 4678 and 5675 added on "
+                         "2026-12-01 after those three results were known."
+                         + _win_notes("family 34"),
+                   declared_by=WIN_DECLARED_BY if WIN_TAG else RESCORE_DECLARED_BY)
+    if not WIN_TAG:
+        _supersede("time", fam)
     nb = _notebook()
     if nb.family_denominator(fam)["n_declared"] < len(targets):
         added = nb.declare_family_tests(
@@ -291,7 +342,7 @@ def stage_time(refresh: bool) -> None:
         print(f"extended family {fam}: +{len(added)} tests", flush=True)
     pad = (float(T_CENTERS[0] - WIN_S / 2), float(T_CENTERS[-1] + WIN_S / 2))
     for animal, session, config in targets:
-        name = f"time_{animal}_{session}"
+        name = f"time{WIN_TAG}_{animal}_{session}"
         if _load(name) is not None and not refresh:
             print(f"{name}: cached", flush=True)
             continue
@@ -321,7 +372,7 @@ def stage_time(refresh: bool) -> None:
         _save(name, res)
         print(f"{name}: peak {res['observed'][best]:.3f} at {T_CENTERS[best]} s, "
               f"min corrected p {p:.4f} ({time.time() - t0:.0f} s)", flush=True)
-    _save_family("family_time", fam)
+    _save_family(f"family_time{WIN_TAG}", fam)
 
 
 # --------------------------------------------------------------------------
@@ -342,7 +393,7 @@ def stage_grouptime(refresh: bool) -> None:
     targets = LADDER + TIME_EXTRA
     fam = _declare(
         "paper fig 3 v2, panel f: time-resolved population decoding of housing group "
-        "(own v other)",
+        "(own v other)" + RESCORED + WIN_NOTE,
         [f"{a}|{s}|group_time_resolved" for a, s, _ in targets],
         notes="One test per merge-day rat: smallest max-statistic-corrected p over windows "
               f"(centres {T_CENTERS[0]}..{T_CENTERS[-1]} s, width {WIN_S} s), 10 PCs, "
@@ -352,11 +403,16 @@ def stage_grouptime(refresh: bool) -> None:
               "exploratory run of this exact test on rat631 20251216 had been seen (8 windows "
               "with corrected p < .05, centres 0.25-2.0 s, smallest p .001; prompted by a "
               "notebook plot of group decoding). The rat631 test is therefore a re-run of a "
-              "known result, not a prediction; the other four rats had not been run.",
-        declared_by="Misha Proskurin (requested 2026-12-01; entered by Claude)")
+              "known result, not a prediction; the other four rats had not been run. "
+              "Rerun of family 15 (same five tests, same settings) on the rescored cohort-9 "
+              "events; every family-15 result was known when this was declared."
+              + _win_notes("family 35"),
+        declared_by=WIN_DECLARED_BY if WIN_TAG else RESCORE_DECLARED_BY)
+    if not WIN_TAG:
+        _supersede("grouptime", fam)
     pad = (float(T_CENTERS[0] - WIN_S / 2), float(T_CENTERS[-1] + WIN_S / 2))
     for animal, session, config in targets:
-        name = f"grouptime_{animal}_{session}"
+        name = f"grouptime{WIN_TAG}_{animal}_{session}"
         key = f"{animal}|{session}|group_time_resolved"
         if _load(name) is not None and not refresh:
             print(f"{name}: cached", flush=True)
@@ -412,7 +468,7 @@ def stage_grouptime(refresh: bool) -> None:
               f"(null mean {res['null_mean'][best]:.3f}), min corrected p {p:.4f}, "
               f"{int(sig.sum())} windows p<.05 {T_CENTERS[sig].tolist()} "
               f"({time.time() - t0:.0f} s)", flush=True)
-    _save_family("family_grouptime", fam)
+    _save_family(f"family_grouptime{WIN_TAG}", fam)
 
 
 # --------------------------------------------------------------------------
@@ -824,7 +880,18 @@ def main(argv=None) -> int:
     p.add_argument("stages", nargs="+", choices=STAGES)
     p.add_argument("--refresh", action="store_true")
     p.add_argument("--jobs", type=int, default=6)
+    p.add_argument("--win_s", type=float, default=0.5,
+                   help="time/grouptime window width (s); anything but 0.5 gets its own caches "
+                        "and families")
     args = p.parse_args(argv)
+    global WIN_S, WIN_TAG, WIN_NOTE
+    if args.win_s != 0.5:
+        unsupported = set(args.stages) - {"time", "grouptime"}
+        if unsupported:
+            p.error(f"--win_s applies to time and grouptime only, not {sorted(unsupported)}")
+        WIN_S = float(args.win_s)
+        WIN_TAG = f"_win{round(1000 * WIN_S)}ms"
+        WIN_NOTE = f" [{WIN_S:g} s windows, chosen 2026-12-09 after the 0.5 s results]"
     for st in args.stages:
         print(f"=== {st} ===", flush=True)
         if st == "ladder":

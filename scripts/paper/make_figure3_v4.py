@@ -18,13 +18,23 @@ Group example choice (``GROUP_EXAMPLES``), by version 2's partner rule: the cand
 were the 46 FDR-significant group cells (rat 631: 23, rat 5675: 23). Each was scored on
 the AUC between own and other group of the rate in 0-1.5 s, required to keep its sign on
 odd and even encounters and in the first and second half of the session, and ranked on how
-close the two groups' rates are before onset (-3 to 0 s). Neither cell shown is significant
-for partner decoding. All of rat 5675's candidates differ by >= 26% between the groups
-before onset, so, as with rat 630 in panel a, none is shown. Unit 1107's own-group rate
+close the two groups' rates are before onset (-3 to 0 s). That pool is from the old cohort-9
+scoring; on the rescored events (2026-12-08) it is 90 cells (rat 631: 23, rat 4679: 17,
+rat 5675: 50) and the choice was not redone. Rat 631's cells are cohort 7 and did not
+move. Neither cell shown is significant for partner decoding. All of rat 5675's 23 old-pool
+candidates differ by >= 26% between the groups before onset, so, as with rat 630 in panel
+a, none is shown. Unit 1107's own-group rate
 before onset is ~25% lower than its other-group rate; unit 955's is matched (2%).
 
 What the legend has to add to version 3's notes:
 
+* Panels d and f use 1 s windows centred on each time point (0.25 s step, so adjacent windows
+  overlap by 0.75 s), not version 3's 0.5 s. The width was changed on 2026-12-09, after the
+  0.5 s results were known (notebook families 36 and 37; the 0.5 s families 34 and 35 stand).
+  At 1 s, 3 of 5 rats pass panel d's test (rats 4679, 5675, 4678; q = .005, .015, .017) and
+  4 of 5 pass panel f's (all but rat 630; q = .002, .002, .022, .024). A centred window
+  reaches 0.5 s either side of its time point, so a mark at 0 s includes 0.5 s before onset;
+  panel d's marks at -0.25 and 0 s are of that kind.
 * Panel b's encounters are the peaceful encounters (EC) whose partner has a known housing
   group (rat 631: own 164, other 87). The decode of panels e and h counted 165 and 87; the
   example AUC is a description, its q is the decode's.
@@ -61,7 +71,9 @@ OWN, OTHER = hs.INGROUP, hs.OUTGROUP   # blue / vermillion, as Yuxin's fig2fghi 
 
 # (rat, unit), version 3's first and third partner cells
 PARTNER_EXAMPLES = [("rat631", 1119), ("rat4679", 760)]
-PARTNER_AUC = [0.67, 0.87]        # preferred partner against the other, rate in 0-1.5 s
+# rat 4679 unit 760 was 0.87 on the old cohort-9 scoring; 0.73 on the rescored events (2026-12-08),
+# still FDR-significant (q = .010). Kept, not re-picked.
+PARTNER_AUC = [0.67, 0.73]        # preferred partner against the other, rate in 0-1.5 s
 # (rat, unit), group cells; see the module docstring for how they were chosen
 GROUP_EXAMPLES = [("rat631", 955), ("rat631", 1107)]
 GROUP_AUC = [0.67, 0.71]          # preferred group against the other, rate in 0-1.5 s
@@ -157,6 +169,27 @@ def panel_group_examples(fig, spec) -> None:
     _section_xlabel(fig, axes[1::2], "Time from encounter onset (s)")
 
 
+# Panels d and f: 1 s windows (still centred, 0.25 s step), notebook families 36 and 37
+# (Misha, 2026-12-09). Versions 2 and 3 keep the declared 0.5 s windows (families 34 and 35).
+# The width was changed after every 0.5 s result was known; the max-statistic over windows
+# does not cover that choice, and the legend has to say so.
+WIN_TAG = "_win1000ms"
+
+
+def panel_partner_time(fig, spec) -> None:
+    v3._one_time_course(fig, spec, "rat4679", f"time{WIN_TAG}", f"family_time{WIN_TAG}",
+                        "time_resolved", "Rat 4679 · partners, {counts}", marked=9,
+                        q_expected=0.005, labels={"observed": (-3.05, 71.5), "null": (0.25, 37.0)},
+                        passing_expected=["rat4678", "rat4679", "rat5675"])
+
+
+def panel_group_time(fig, spec) -> None:
+    v3._one_time_course(fig, spec, "rat631", f"grouptime{WIN_TAG}", f"family_grouptime{WIN_TAG}",
+                        "group_time_resolved", "Rat 631 · own {own} v other {other}", marked=9,
+                        q_expected=0.002, labels=None,
+                        passing_expected=["rat4678", "rat4679", "rat5675", "rat631"])
+
+
 SECTION_TITLE = {"a": "Individual identity", "b": "Group identity"}
 
 # version 3's wording -> the house style (house_style.py); every key must be found
@@ -171,12 +204,13 @@ RELABEL = {
     "matched: 5 pairs,\nnot tested": "Matched, 5 pairs,\nnot tested",
     "Position at onset\n(open: not matched)": "Position at onset\n(open, not matched)",
     "q < 0.05 for": "FDR < 0.05 for",
-    "1 of 5 rats passes; q = .005": "1/5 rats, FDR q = 0.005",
+    "3 of 5 rats pass; q = .005": "3/5 rats, FDR q = 0.005",     # panel d (family 36)
+    "4 of 5 rats pass; q = .002": "4/5 rats, FDR q = 0.002",     # panel f (family 37)
 }
 
 PANELS = {"a": panel_partner_examples, "b": panel_group_examples,
-          "c": v3.panel_partner_cells, "d": v3.panel_partner_time,
-          "e": v3.panel_group_cells, "f": v3.panel_group_time,
+          "c": v3.panel_partner_cells, "d": panel_partner_time,
+          "e": v3.panel_group_cells, "f": panel_group_time,
           "g": v3.panel_spatial, "h": v3.panel_partner_v_group}
 
 

@@ -1012,7 +1012,16 @@ def _pca_project(train: np.ndarray, test: np.ndarray, n_components: int
     Zte = (test - mu) / sd
     Ztr[:, flat] = 0.0
     Zte[:, flat] = 0.0
-    _, s, vt = np.linalg.svd(Ztr - Ztr.mean(axis=0), full_matrices=False)
+    try:
+        _, s, vt = np.linalg.svd(Ztr - Ztr.mean(axis=0), full_matrices=False)
+    except np.linalg.LinAlgError:
+        # numpy 1.26's bundled LAPACK can fail to converge on a finite, well-conditioned
+        # matrix (first seen 2026-12-09: rat4679 20260929, group time course, 1 s windows,
+        # 192 x 576); scipy's gesvd does not. Only reached where numpy raises, so no result
+        # that numpy computed changes.
+        import scipy.linalg
+        _, s, vt = scipy.linalg.svd(Ztr - Ztr.mean(axis=0), full_matrices=False,
+                                    lapack_driver="gesvd")
     tol = s[0] * max(Ztr.shape) * np.finfo(np.float64).eps if s.size else 0.0
     k = int(min(n_components, np.sum(s > tol)))
     out_tr = np.zeros((train.shape[0], n_components))

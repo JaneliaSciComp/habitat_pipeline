@@ -719,6 +719,20 @@ class TestTimeResolved:
         tr_low, te_low = ic._pca_project(low, test_a, 4)
         assert np.allclose(tr_low[:, 1:], 0.0) and np.allclose(te_low[:, 1:], 0.0)
 
+    def test_falls_back_to_scipy_when_numpy_svd_does_not_converge(self, monkeypatch):
+        rng = np.random.default_rng(1)
+        train, test = rng.poisson(3.0, (40, 15)).astype(float), rng.poisson(3.0, (9, 15)).astype(float)
+        tr_np, te_np = ic._pca_project(train, test, 5)
+
+        def no_convergence(*args, **kwargs):
+            raise np.linalg.LinAlgError("SVD did not converge")
+        monkeypatch.setattr(np.linalg, "svd", no_convergence)
+        tr_sp, te_sp = ic._pca_project(train, test, 5)
+        # the same components up to the sign of each one
+        sign = np.sign(np.sum(tr_np * tr_sp, axis=0))
+        assert np.all(sign != 0)
+        assert np.allclose(tr_sp * sign, tr_np) and np.allclose(te_sp * sign, te_np)
+
 
 # ---------------------------------------------------------------------------
 # 11. Power

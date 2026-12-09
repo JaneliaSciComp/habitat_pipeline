@@ -33,6 +33,12 @@ BH runs over the declared family of 8 tests (4 recordings x 2 decoders). Whether
 reported as descriptive. The free shuffle does not control for slow drift: in the
 meet-and-greet each opponent occupies its own 15-min blocks, and on merge day partners
 are confounded with time in session.
+
+**Rescoring (2026-12-08).** The merge-day scoring was replaced (409 -> 944 rows, now
+10:04-13:27 EDT), which changes every merge-day event set. The family was re-declared
+under a new name and run again in full, the meet-and-greet included. The first family
+(21, 2026-12-04, on the 409-row file) is marked superseded in the notebook rather than
+overwritten (Misha, 2026-12-08). Its outputs were moved to ``superseded_20261208/``.
 """
 
 from __future__ import annotations
@@ -54,7 +60,12 @@ from analysis._paths import results_dir  # noqa: E402
 
 MODULE = "ephys.decode_opponent_identity"
 DECLARED_BY = "Misha Proskurin (request 2026-12-04; entered by Claude)"
-FAMILY_NAME = "IMU-only v neural population, top-2 opponent decoding, cohort 9 (2026-12-04)"
+FAMILY_NAME = ("IMU-only v neural population, top-2 opponent decoding, cohort 9 "
+               "(2026-12-08, rescored merge-day events)")
+#: (family id, reason) this family replaces; marked superseded when this one is declared.
+SUPERSEDES = (21, "merge-day scoring replaced 2026-12-08 (20260929_behavior_event_df.csv "
+                  "409 -> 944 rows, md5 d0fb5b60); every merge-day event set changed, so the "
+                  "family was re-declared and rerun in full (Misha, 2026-12-08)")
 COHORT9_CONFIG = "config/cohort9_paths.json"
 WINDOW = (-1.0, 2.0)
 BIN = 0.5
@@ -69,7 +80,7 @@ RECORDINGS = [
     {"kind": "meet", "animal": "4679", "session": "20261022_155923", "behavior": ("SN", "EC")},
 ]
 OUT = results_dir("imu_baseline")
-FIG_DIR = REPO / "reports" / "figures" / "imu_baseline"
+FIG_DIR = OUT                      # figures sit beside the results (moved by Misha, 2026-12-09)
 
 
 def _key(rec, decoder):
@@ -324,11 +335,11 @@ def cell_significance(r):
     raise FileNotFoundError(f"no cached per-cell FDR matches rat{rec['animal']} {rec['session']}")
 
 
-def plot(results, path_stem, family_fdr=None, alpha=0.05):
+def plot(results, path_stem, family_fdr=None, alpha=0.05, family_id=None):
     """Per-cell accuracies (significant cells in aqua) plus the IMU and population markers.
 
     A marker is filled when its declared test has q < ``alpha`` in ``family_fdr``
-    (family 21), and drawn as an open edge otherwise.
+    (notebook family ``family_id``), and drawn as an open edge otherwise.
     """
     import matplotlib
     matplotlib.use("Agg")
@@ -394,7 +405,7 @@ def plot(results, path_stem, family_fdr=None, alpha=0.05):
         Line2D([], [], ls="", marker="D", ms=5, mfc=c_imu, mec=c_imu,
                label="IMU only (|a|, |ω|, VeDBA)"),
         Line2D([], [], ls="", marker="o", ms=6, mfc=surface, mec=ink2,
-               label="open marker: q ≥ .05 (family 21)"),
+               label="open marker: q ≥ .05" + (f" (family {family_id})" if family_id else "")),
     ]
     ax.legend(handles=handles, fontsize=6.2, frameon=False, loc="upper left", ncol=3,
               labelcolor=ink2)
@@ -426,7 +437,8 @@ def main(argv=None):
     if args.plot_only:
         with open(pkl, "rb") as fh:
             payload = pickle.load(fh)
-        print(plot(payload["results"], stem, payload.get("family_fdr")))
+        print(plot(payload["results"], stem, payload.get("family_fdr"),
+                   family_id=payload.get("family_id")))
         return 0
 
     nb = fam = None
@@ -443,6 +455,14 @@ def main(argv=None):
         if nb.family_denominator(fam)["n_declared"] == 0:
             nb.declare_family_tests(fam, keys, declared_by=DECLARED_BY)
             print(f"declared family {fam}: {len(keys)} tests", flush=True)
+        if SUPERSEDES is not None:
+            from database.lab_notebook import TestFamily
+            old_id, why = SUPERSEDES
+            with nb.get_db_session() as db:
+                done = db.get(TestFamily, old_id).superseded_by_id is not None
+            if not done:
+                nb.supersede_family(old_id, fam, reason=why, actor=DECLARED_BY)
+                print(f"family {old_id} marked superseded by {fam}", flush=True)
         m = nb.family_denominator(fam)["n_tests_for_correction"]
         res = fdr_resolution(n_tests=m, n_shuffles=args.n_shuffles, alpha=0.05)
         print(f"family {fam}: m={m}, resolution {res}", flush=True)
@@ -477,7 +497,7 @@ def main(argv=None):
         r["imu"] = {k: v for k, v in r["imu"].items() if k != "fold_accuracies"}
     (OUT / f"cohort9_top2_imu_v_neural_s{args.n_shuffles}_summary.json").write_text(
         json.dumps(_jsonable(slim), indent=1, default=str))
-    figs = plot(results, stem, payload["family_fdr"]) if results else []
+    figs = plot(results, stem, payload["family_fdr"], family_id=fam) if results else []
     print("figures:", figs)
     if nb is not None:
         print(json.dumps(_jsonable(payload["family_fdr"]), indent=1, default=str))

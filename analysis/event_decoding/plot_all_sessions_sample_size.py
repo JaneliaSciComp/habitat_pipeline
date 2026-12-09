@@ -143,10 +143,21 @@ def plot(d: pd.DataFrame, stem: str) -> Path:
         ax.set_xlim(0, None)
         ax.grid(True, alpha=0.3)
     # Label the scored-event points; the FERAL ones are identified in the CSV.
+    labelled = d[(d["kind"] != "feral") & np.isfinite(d["frac_q_sig"].astype(float))
+                 & (d["n_q_sig"] > 0)]
+    y_span = np.nanmax(d["frac_q_sig"].astype(float)) or 1.0
+
+    def _crowded_from_above(r) -> bool:
+        """Another labelled point sits just above this one, so its label would collide."""
+        dx = (labelled["events_per_opponent"] - r["events_per_opponent"]).abs()
+        dy = labelled["frac_q_sig"].astype(float) - float(r["frac_q_sig"])
+        return bool(((dx < 5) & (dy > 0) & (dy < 0.05 * y_span)).any())
+
     for _, r in d[d["kind"] != "feral"].iterrows():
         txt = f"{r['animal'].removeprefix('rat')} {r['recording'][4:8]}"
         if np.isfinite(float(r["frac_q_sig"])) and r["n_q_sig"] > 0:
-            a1.annotate(txt, (r["events_per_opponent"], r["frac_q_sig"]), xytext=(5, 2),
+            a1.annotate(txt, (r["events_per_opponent"], r["frac_q_sig"]),
+                        xytext=(5, -8) if _crowded_from_above(r) else (5, 2),
                         textcoords="offset points", fontsize=5.5, color="dimgray")
         if r["cohort"] == "cohort9":
             a2.annotate(txt, (r["events_per_opponent"], r["mean_balanced_accuracy"]),

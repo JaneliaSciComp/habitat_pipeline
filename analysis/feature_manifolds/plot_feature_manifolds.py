@@ -26,6 +26,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from analysis.cell_type_network.plot_cell_type_network import INK, MUTED, NULL_C, _style  # noqa: E402
+from analysis.feature_manifolds import run_feature_manifolds as rfm  # noqa: E402
 from analysis.feature_manifolds.run_feature_manifolds import ALPHA, OUT, RATS  # noqa: E402
 
 LOW_C, HIGH_C = "#257de0", "#f47230"
@@ -287,8 +288,88 @@ def fig_multiplicity():
     pd.DataFrame(rows).to_csv(OUT / "multiplicity.csv", index=False)
 
 
-def main() -> int:
+SMOOTH_C = {0.25: "#8fbdf0", 0.5: "#1f5fae"}          # one hue, light -> dark with sigma
+
+
+def _load_all(name):
+    """``name`` CSV of the primary run and of each smoothing width found, keyed by sigma."""
+    out = {0.0: pd.read_csv(rfm.out_dir(0) / name)}
+    for sm in rfm.SMOOTH_SIGMAS_S:
+        f = rfm.out_dir(sm) / name
+        if f.exists():
+            out[sm] = pd.read_csv(f)
+    return out
+
+
+def _paired(ax, tabs, keys, val, transform=None, lim=None, sig=True):
+    t0 = tabs[0.0].set_index(keys)
+    for sm, t in tabs.items():
+        if not sm:
+            continue
+        m = t0.join(t.set_index(keys), rsuffix="_s", how="inner")
+        x, y = m[val].to_numpy(float), m[f"{val}_s"].to_numpy(float)
+        if transform is not None:
+            x, y = transform(x), transform(y)
+        filled = (m.q_family_s < ALPHA).to_numpy() if sig and "q_family_s" in m else np.ones(len(m), bool)
+        ax.scatter(x[filled], y[filled], s=14, color=SMOOTH_C[sm], edgecolor="white", linewidth=0.4,
+                   label=f"σ {sm:g} s", zorder=3)
+        ax.scatter(x[~filled], y[~filled], s=14, facecolor="white", edgecolor=SMOOTH_C[sm], linewidth=0.9,
+                   zorder=3)
+    lo, hi = lim if lim is not None else (min(ax.get_xlim()[0], ax.get_ylim()[0]),
+                                          max(ax.get_xlim()[1], ax.get_ylim()[1]))
+    ax.plot([lo, hi], [lo, hi], color=NULL_C, lw=0.8, zorder=1)
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(lo, hi)
+    ax.set_aspect("equal")
+
+
+def fig_smoothing():
+    """Paired comparison of each smoothing width against the primary (unsmoothed) run."""
+    enc, cei, geo, sha = (_load_all(f) for f in ("encoding.csv", "ceilings.csv", "overlap.csv",
+                                                 "sharing.csv"))
+    if len(enc) < 2:
+        print("  no smoothed results yet")
+        return
+    fig, axes = plt.subplots(1, 5, figsize=(8.6, 2.25))
+    lo, hi = _sym((-3e-3, 0.08))
+    _paired(axes[0], enc, ["rat", "group"], "mean_delta_r2", _sym, (lo, hi))
+    tk = (-1e-3, 0, 1e-3, 1e-2)
+    axes[0].set_xticks(_sym(tk), [_tick_label(t) for t in tk])
+    axes[0].set_yticks(_sym(tk), [_tick_label(t) for t in tk])
+    axes[0].set_title("mean unique R²\n(rat × group)", loc="left")
+    _paired(axes[1], cei, ["rat", "group"], "ceiling", lim=(0, 1), sig=False)
+    axes[1].set_title("split-half ceiling\n(rat × group)", loc="left")
+    _paired(axes[2], geo, ["rat", "a", "b"], "alignment", lim=(0, 0.26))
+    axes[2].set_title("pair alignment\n(rat × pair)", loc="left")
+    _paired(axes[3], geo, ["rat", "a", "b"], "null_mean", lim=(0, 0.14), sig=False)
+    axes[3].set_title("null mean alignment\n(rat × pair)", loc="left")
+    m = max(np.nanmax(np.abs(t.rho)) for t in sha.values()) * 1.05
+    _paired(axes[4], sha, ["rat", "a", "b"], "rho", lim=(-m, m))
+    axes[4].set_title("unit sharing ρ\n(rat × pair)", loc="left")
+    for ax in axes:
+        ax.set_xlabel("unsmoothed (primary)")
+    axes[0].set_ylabel("smoothed")
+    axes[4].legend(frameon=False, fontsize=5.8, loc="lower right", handletextpad=0.2)
+    fig.suptitle("Smoothing sensitivity: each point is one test, smoothed against the primary run "
+                 "(filled: q_family < .05 in the smoothed family; grey: identity line)",
+                 x=0.01, ha="left", fontsize=7)
+    fig.tight_layout(w_pad=1.0)
+    _save(fig, "fig_fm_smoothing")
+
+
+def main(argv=None) -> int:
+    import argparse
+    global OUT
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--smooth-s", type=float, default=0.0,
+                    help="draw the standard figures for this smoothing width (into its directory)")
+    ap.add_argument("--compare", action="store_true", help="only the smoothed-vs-primary figure")
+    a = ap.parse_args(argv)
     _style()
+    if a.compare:
+        fig_smoothing()
+        return 0
+    OUT = rfm.out_dir(a.smooth_s)
     fig_encoding()
     fig_overlap()
     fig_sharing()

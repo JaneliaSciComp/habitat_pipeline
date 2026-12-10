@@ -173,9 +173,9 @@ class SessionBrowser:
         self.rescan_btn.on_click(self._on_rescan)
         self.table.param.watch(self._on_select, "selection")
         self.explore_btn.on_click(self._on_explore_click)
-        # The explore view's controls live in the template sidebar, which the
-        # browser keeps collapsed; open it client-side (FastListTemplate's openNav).
-        self.explore_btn.js_on_click(code="if (window.openNav) { openNav(); }")
+        # The explore view opens the (collapsed) template sidebar itself, after it
+        # has swapped the sidebar contents; opening it here, client-side, showed
+        # the browser's cohort panel until the server round trip landed.
         self.track_btn.on_click(self._on_compute_tracking)
 
         self.view = pn.Row(

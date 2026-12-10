@@ -586,6 +586,12 @@ class HabitatApp:
         self.browser = SessionBrowser(COHORT_NAMES, on_explore=self._explore_from_browser)
         self._main = pn.Column(self.browser.view, sizing_mode="stretch_both")
         self._sidebar = pn.Column(self.browser.sidebar, width=280)
+        # Opens the collapsed template sidebar from Python. Bumping the value
+        # runs FastListTemplate's openNav() in the browser, and that change
+        # arrives after the sidebar's new contents, so the browser's cohort
+        # panel never flashes on Explore.
+        self._open_nav = pn.widgets.IntInput(value=0, visible=False)
+        self._open_nav.jscallback(value="if (window.openNav) { openNav(); }")
 
         self.cohort_sel.param.watch(self._update_sessions, "value")
         self.session_sel.param.watch(self._update_animals, "value")
@@ -629,6 +635,7 @@ class HabitatApp:
             self.animal_sel.options = sorted(set(self.animal_sel.options) | {animal_id})
         self.animal_sel.value = animal_id
         self._show_view("explore")
+        self._open_nav.value += 1
         await self._load_session(cohort_label, session_id, animal_id)
 
     def _restore_data(self, cohort, session_id, animal_id):
@@ -1605,7 +1612,7 @@ class HabitatApp:
     def layout(self):
         return pn.template.FastListTemplate(
             title="Habitat Pipeline — Interactive",
-            sidebar=[self._sidebar],
+            sidebar=[self._sidebar, self._open_nav],
             main=[self._main],
             # Browser first: the table needs the width; ☰ (or Explore) opens it.
             collapsed_sidebar=True,

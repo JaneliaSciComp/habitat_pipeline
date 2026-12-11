@@ -75,6 +75,24 @@ TIME_CMAP_START = 0.3                   # viridis from blue: its purple end is l
 DARK = {"bg": "#191919", "ink": "#efefef", "ink2": "#9c9c9c", "grid": "#383838"}
 SLOTS = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"]
 OTHER_COLOR = "#9c9c9c"
+# Light theme: the same eight hues stepped for a white surface (dataviz reference palette).
+SLOTS_LIGHT = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2",
+               "#ec4647"]
+THEMES = {
+    "dark": {"bg": "#191919", "ink": "#efefef", "ink2": "#9c9c9c", "grid": "#383838",
+             "slots": SLOTS, "other": OTHER_COLOR, "accent": "#ffffff", "arena_bg": "black",
+             "arena_ink": "#efefef", "halo": None, "mark_edge": "#191919", "mark_lw": 0.8,
+             "raster_cmap": ("inferno", 1.0), "div": ("#338ced", "#383838", "#eb6263"),
+             "frame": ("scale", FRAME_DARKEN), "path_alpha": 0.55},
+    # white page: the arena photo is washed toward white, overlays are dark with a white halo,
+    # the raster stays inferno; the time colours are darkened so the late end stays visible
+    "light": {"bg": "#ffffff", "ink": "#191919", "ink2": "#666666", "grid": "#e7e7e7",
+              "slots": SLOTS_LIGHT, "other": "#8a8a8a", "accent": "#191919",
+              "arena_bg": "#ffffff", "arena_ink": "#191919", "halo": "#ffffff",
+              "mark_edge": "#191919", "mark_lw": 0.6, "raster_cmap": ("inferno", 1.0),
+              "div": ("#257de0", "#efefef", "#ec4647"), "frame": ("wash", 0.45),
+              "path_alpha": 0.7},
+}
 TYPE_MARKERS = {"EC": "o", "F": "*", "PS": "s", "C": "^", "SN": "D"}
 OTHER_MARKER = "X"
 TYPE_NAMES = {"EC": "encounter", "F": "fight", "PS": "push", "C": "chase", "SN": "sniff"}
@@ -200,12 +218,42 @@ def _parse_wall(wall: str) -> Tuple[str, str]:
     return a, b
 
 
-def time_cmap():
-    """Viridis from TIME_CMAP_START: blue -> teal -> green -> yellow."""
+def _srgb_to_oklab(rgb: np.ndarray) -> np.ndarray:
+    lin = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+    m1 = np.array([[0.4122214708, 0.5363325363, 0.0514459929],
+                   [0.2119034982, 0.6806995451, 0.1073969566],
+                   [0.0883024619, 0.2817188376, 0.6299787005]])
+    m2 = np.array([[0.2104542553, 0.7936177850, -0.0040720468],
+                   [1.9779984951, -2.4285922050, 0.4505937099],
+                   [0.0259040371, 0.7827717662, -0.8086757660]])
+    return np.cbrt(lin @ m1.T) @ m2.T
+
+
+def _oklab_to_srgb(lab: np.ndarray) -> np.ndarray:
+    m2i = np.array([[1.0, 0.3963377774, 0.2158037573],
+                    [1.0, -0.1055613458, -0.0638541728],
+                    [1.0, -0.0894841775, -1.2914855480]])
+    m1i = np.array([[4.0767416621, -3.3077115913, 0.2309699292],
+                    [-1.2684380046, 2.6097574011, -0.3413193965],
+                    [-0.0041960863, -0.7034186147, 1.7076147010]])
+    lin = np.clip(((lab @ m2i.T) ** 3) @ m1i.T, 0, 1)
+    return np.where(lin <= 0.0031308, 12.92 * lin, 1.055 * lin ** (1 / 2.4) - 0.055)
+
+
+def time_cmap(theme: str = "dark"):
+    """Viridis from TIME_CMAP_START: blue -> teal -> green -> yellow.
+
+    On the light theme the same hues are re-stepped to OKLab lightness 0.48 -> 0.72, so the
+    late (yellow) end reads as gold on white instead of vanishing; hue order is unchanged.
+    """
     import matplotlib.pyplot as plt
     from matplotlib.colors import ListedColormap
-    return ListedColormap(plt.get_cmap("viridis")(np.linspace(TIME_CMAP_START, 1.0, 256)),
-                          name="viridis_from_blue")
+    rgb = plt.get_cmap("viridis")(np.linspace(TIME_CMAP_START, 1.0, 256))[:, :3]
+    if theme == "light":
+        lab = _srgb_to_oklab(rgb)
+        lab[:, 0] = np.linspace(0.48, 0.72, len(lab))
+        rgb = _oklab_to_srgb(lab)
+    return ListedColormap(rgb, name=f"viridis_from_blue_{theme}")
 
 
 def _stat(p) -> List:
@@ -510,13 +558,15 @@ def _segments(t, x, y, max_gap):
 
 
 def render(prep_path: Path, out: Path, preview: Optional[List[int]] = None,
-           max_frames: Optional[int] = None, codec: str = "mp4v", trail_s: float = TRAIL_S) -> None:
+           max_frames: Optional[int] = None, codec: str = "mp4v", trail_s: float = TRAIL_S,
+           theme: str = "dark") -> None:
     import cv2
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.collections import LineCollection
-    from matplotlib.colors import LinearSegmentedColormap, Normalize, to_rgba
+    from matplotlib.colors import LinearSegmentedColormap, ListedColormap, Normalize, to_rgba
+    from matplotlib import patheffects
     from matplotlib.lines import Line2D
     from matplotlib.patches import Rectangle
     from mpl_toolkits.mplot3d.art3d import Line3DCollection
@@ -529,13 +579,17 @@ def render(prep_path: Path, out: Path, preview: Optional[List[int]] = None,
     T_all, n_frames = FR["T"], M["n_frames"]
     dT = (t1 - t0) / (n_frames - 1)
     own = groups.get(focal)
-    c = DARK
+    c = THEMES[theme]
+    if theme != "dark":                  # the cache holds dark slots; same slot, other step
+        pal = {n: (c["slots"][SLOTS.index(h)] if h in SLOTS else c["other"])
+               for n, h in pal.items()}
+    halo = ([patheffects.withStroke(linewidth=3, foreground=c["halo"])] if c["halo"] else None)
     norm = Normalize(t0, t1)
-    vir = time_cmap()
+    vir = time_cmap(theme)
     span = "window" if M.get("wall") else "recording"
 
     def col(name):
-        return pal.get(name, OTHER_COLOR)
+        return pal.get(name, c["other"])
 
     plt.rcParams.update({"font.size": 10, "text.color": c["ink"], "axes.labelcolor": c["ink"],
                          "xtick.color": c["ink2"], "ytick.color": c["ink2"],
@@ -559,7 +613,7 @@ def render(prep_path: Path, out: Path, preview: Optional[List[int]] = None,
     aw = 0.60
     ah = aw * W_PX / H_PX * ARENA_H / ARENA_W
     ax = fig.add_axes([0.012, 0.905 - ah, aw, ah])
-    ax.set_facecolor("black")
+    ax.set_facecolor(c["arena_bg"])
     blank = np.zeros((int(FRAME_W * ARENA_H / ARENA_W), FRAME_W, 3), np.uint8)
     im = ax.imshow(blank, extent=[0, ARENA_W, ARENA_H, 0], interpolation="bilinear", zorder=0)
     no_video = ax.text(ARENA_W / 2, ARENA_H / 2, "", ha="center", va="center", color=c["ink2"])
@@ -567,16 +621,17 @@ def render(prep_path: Path, out: Path, preview: Optional[List[int]] = None,
     ax.set_ylim(ARENA_H, 0)
     ax.axis("off")
     if M["x_wall"] is not None:
-        ax.plot([M["x_wall"]] * 2, [0, ARENA_H], color=c["ink"], lw=1.2, ls=(0, (5, 5)),
+        ax.plot([M["x_wall"]] * 2, [0, ARENA_H], color=c["arena_ink"], lw=1.2, ls=(0, (5, 5)),
                 alpha=0.45, zorder=1)
-        ax.text(M["x_wall"] + 25, 40, "wall (door open)", color=c["ink2"], fontsize=8.5,
-                va="top", zorder=1)
+        ax.text(M["x_wall"] + 25, 40, "wall (door open)", color=c["arena_ink"], fontsize=8.5,
+                va="top", zorder=1, alpha=0.75, path_effects=halo)
 
     F = TR[focal]
     seg_all, seg_t = _segments(F["t"], F["x"], F["y"], MAX_GAP_S)
     seg_all, seg_t = seg_all[seg_t >= t0], seg_t[seg_t >= t0]   # tracks start TAIL_S early
     seg_c = vir(norm(seg_t))
-    path_lc = LineCollection([], linewidths=1.0, alpha=0.55, zorder=2, capstyle="round")
+    path_lc = LineCollection([], linewidths=1.0, alpha=c["path_alpha"], zorder=2,
+                             capstyle="round")
     trail_lc = LineCollection([], linewidths=3.2, zorder=6, capstyle="round")
     ax.add_collection(path_lc)
     ax.add_collection(trail_lc)
@@ -584,26 +639,31 @@ def render(prep_path: Path, out: Path, preview: Optional[List[int]] = None,
     others = sorted(n for n in TR if n != focal)
     tails_lc = LineCollection([], linewidths=1.6, alpha=0.75, zorder=3, capstyle="round")
     ax.add_collection(tails_lc)
-    rats_sc = ax.scatter([], [], s=110, edgecolors=c["bg"], linewidths=1.2, zorder=7)
-    labels = {n: ax.text(0, 0, n.replace("rat", ""), fontsize=9, color=c["ink"], zorder=8,
-                         fontweight="bold", visible=False) for n in others}
+    rats_sc = ax.scatter([], [], s=110, edgecolors=c["mark_edge"], linewidths=1.2, zorder=7)
+    labels = {n: ax.text(0, 0, n.replace("rat", ""), fontsize=9, color=c["arena_ink"], zorder=8,
+                         fontweight="bold", visible=False, path_effects=halo) for n in others}
 
     flash_lc = LineCollection([], zorder=4, capstyle="round")
     ax.add_collection(flash_lc)
     type_sc = {}
     for ty in list(TYPE_MARKERS) + ["other"]:
         mk = TYPE_MARKERS.get(ty, OTHER_MARKER)
-        type_sc[ty] = ax.scatter([], [], marker=mk, edgecolors=c["bg"], linewidths=0.8, zorder=5)
+        type_sc[ty] = ax.scatter([], [], marker=mk, edgecolors=c["mark_edge"],
+                                 linewidths=c["mark_lw"], zorder=5)
     ev_type = np.array([t if t in TYPE_MARKERS else "other" for t in EV["type"]])
     ev_t = EV["t"].to_numpy(float)
     ev_rgba = np.array([to_rgba(col(o)) for o in EV["opponent"]])
     placed = np.isfinite(EV["fx"].to_numpy(float))
 
-    focal_ring = ax.scatter([], [], s=330, facecolors="none", edgecolors="#ffffff",
+    focal_ring = ax.scatter([], [], s=330, facecolors="none", edgecolors=c["accent"],
                             linewidths=2.4, zorder=9)
-    (heading,) = ax.plot([], [], color="#ffffff", lw=2.0, zorder=9, solid_capstyle="round")
+    (heading,) = ax.plot([], [], color=c["accent"], lw=2.0, zorder=9, solid_capstyle="round")
     focal_lab = ax.text(0, 0, focal.replace("rat", ""), fontsize=11, fontweight="bold",
-                        color="#ffffff", zorder=10, visible=False)
+                        color=c["accent"], zorder=10, visible=False, path_effects=halo)
+    if halo:                             # white outline so the dark ring reads on the rat
+        focal_ring.set_path_effects([patheffects.withStroke(linewidth=4.5,
+                                                            foreground=c["halo"])])
+        heading.set_path_effects([patheffects.withStroke(linewidth=4, foreground=c["halo"])])
 
     # marker legend under the arena
     axl = fig.add_axes([0.012, 0.905 - ah - 0.04, aw, 0.035])
@@ -613,7 +673,7 @@ def render(prep_path: Path, out: Path, preview: Optional[List[int]] = None,
     handles.append(Line2D([], [], ls="", marker=OTHER_MARKER, color=c["ink2"], markersize=8,
                           label="other"))
     handles.append(Line2D([], [], ls="", marker="o", markerfacecolor="none",
-                          markeredgecolor="#ffffff", markersize=11, label=f"{focal} now"))
+                          markeredgecolor=c["accent"], markersize=11, label=f"{focal} now"))
     axl.legend(handles=handles, loc="center left", ncol=7, frameon=False, fontsize=10,
                labelcolor=c["ink"], handletextpad=0.3, columnspacing=1.4,
                title="Encounter type:", title_fontsize=10)
@@ -628,7 +688,9 @@ def render(prep_path: Path, out: Path, preview: Optional[List[int]] = None,
     ax_ev = fig.add_axes([rx0, 0.345, rw, 0.035], facecolor=c["bg"])
     ax_r = fig.add_axes([rx0, 0.105, rw, 0.235], facecolor=c["bg"])
     ax_tb = fig.add_axes([rx0, 0.078, rw, 0.018], facecolor=c["bg"])
-    ax_r.imshow(R["img"], aspect="auto", cmap="inferno", vmin=R["vmin"], vmax=R["vmax"],
+    rname, rtop = c["raster_cmap"]                 # (name, top of the range used)
+    rcmap = ListedColormap(plt.get_cmap(rname)(np.linspace(0, rtop, 256)))
+    ax_r.imshow(R["img"], aspect="auto", cmap=rcmap, vmin=R["vmin"], vmax=R["vmax"],
                 extent=[t0, t0 + R["img"].shape[1] * R["block"] * RASTER_BIN, n_units, 0],
                 interpolation="nearest")
     ax_r.set_xlim(t0, t1)
@@ -660,7 +722,7 @@ def render(prep_path: Path, out: Path, preview: Optional[List[int]] = None,
                       lw=0, zorder=5)
         a_.add_patch(r)
         dims.append(r)
-        curs.append(a_.axvline(t0, color="#ffffff", lw=1.4, zorder=6))
+        curs.append(a_.axvline(t0, color=c["accent"], lw=1.4, zorder=6))
 
     # ---- PCA 3D ------------------------------------------------------------------------
     S, pt = P["pca"]["scores"], P["pca"]["t"]
@@ -689,7 +751,7 @@ def render(prep_path: Path, out: Path, preview: Optional[List[int]] = None,
     ev_sc3 = ax3.scatter(S[pi, 0], S[pi, 1], S[pi, 2], s=26, depthshade=False,
                          edgecolors=c["bg"], linewidths=0.5)
     pcur = ax3.scatter([S[0, 0]], [S[0, 1]], [S[0, 2]], s=90, facecolors="none",
-                       edgecolors="#ffffff", linewidths=2, depthshade=False)
+                       edgecolors=c["accent"], linewidths=2, depthshade=False)
 
     # ---- fingerprints and tallies -------------------------------------------------------
     opps = sorted(pal, key=lambda n: (groups.get(n) != own, -int((EV["opponent"] == n).sum()), n))
@@ -699,7 +761,7 @@ def render(prep_path: Path, out: Path, preview: Optional[List[int]] = None,
     vlim = float(np.percentile(np.abs(np.concatenate([f.ravel() for f in finals])), 98)) \
         if finals else 1.0
     vlim = max(vlim, 0.3)
-    div = LinearSegmentedColormap.from_list("div", ["#338ced", c["grid"], "#eb6263"])
+    div = LinearSegmentedColormap.from_list("div", list(c["div"]))
     fig.text(0.64, 0.585, "Mean response around encounter onset, by partner (so far)",
              fontsize=12, fontweight="bold", va="center")
     fig.text(0.64, 0.56, f"units × time (−{FP_PRE:g} to +{FP_POST:g} s), change from the "
@@ -713,7 +775,7 @@ def render(prep_path: Path, out: Path, preview: Optional[List[int]] = None,
                           facecolor=c["bg"])
         img = a_.imshow(np.zeros(resp.shape[1:]), aspect="auto", cmap=div, vmin=-vlim, vmax=vlim,
                         extent=[edges[0], edges[-1], resp.shape[1], 0], interpolation="nearest")
-        a_.axvline(0, color="#ffffff", lw=0.8, ls=(0, (3, 2)))
+        a_.axvline(0, color=c["accent"], lw=0.8, ls=(0, (3, 2)))
         a_.set_yticks([])
         a_.set_xticks([0, 2, 4] if r_ == 1 else [])
         a_.tick_params(labelsize=8)
@@ -725,7 +787,7 @@ def render(prep_path: Path, out: Path, preview: Optional[List[int]] = None,
         tag = "own" if groups.get(o) == own else "other"
         ttl = a_.set_title(f"{o.replace('rat', '')} ({tag})", fontsize=9.5, pad=3)
         nt = a_.text(0.97, 0.05, "", transform=a_.transAxes, ha="right", va="bottom",
-                     fontsize=8, color="#ffffff")
+                     fontsize=8, color=c["accent"])
         fp_axes[o] = (a_, img, ttl, nt)
     fig.text(0.64, 0.537, "Descriptive only: partners are met at different times of day, "
              "so a partner's pattern is confounded with time.",
@@ -782,8 +844,10 @@ def render(prep_path: Path, out: Path, preview: Optional[List[int]] = None,
                     im.set_data(blank)
                     no_video.set_text("no video at this time")
                 else:
-                    im.set_data((cv2.cvtColor(frame, cv2.COLOR_BGR2RGB) * FRAME_DARKEN)
-                                .astype(np.uint8))
+                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).astype(np.float32)
+                    mode, k_ = c["frame"]
+                    rgb = rgb * k_ if mode == "scale" else rgb * (1 - k_) + 255.0 * k_
+                    im.set_data(rgb.astype(np.uint8))
                     no_video.set_text("")
                 last_jpg = jpg
 
@@ -949,6 +1013,7 @@ def main(argv=None) -> int:
     p.add_argument("--max-frames", type=int, default=None)
     p.add_argument("--codec", choices=["mp4v", "avc1"], default="mp4v")
     p.add_argument("--trail-s", type=float, default=TRAIL_S)
+    p.add_argument("--theme", choices=sorted(THEMES), default="dark")
     p.add_argument("--out", type=Path, default=None)
     a = p.parse_args(argv)
 
@@ -959,9 +1024,10 @@ def main(argv=None) -> int:
         if not prep.exists():
             raise SystemExit(f"no prepared cache at {prep}; run --stage prepare first")
         tag = f"_{a.wall.replace(':', '')}" if a.wall else ""
+        tag += "" if a.theme == "dark" else f"_{a.theme}"
         out = a.out or OUT / f"{_rat(a.animal)}_{a.session}_arena{tag}_{a.speed:g}x.mp4"
         preview = [int(x) for x in a.preview.split(",")] if a.preview else None
-        render(prep, out, preview, a.max_frames, a.codec, a.trail_s)
+        render(prep, out, preview, a.max_frames, a.codec, a.trail_s, a.theme)
     return 0
 
 

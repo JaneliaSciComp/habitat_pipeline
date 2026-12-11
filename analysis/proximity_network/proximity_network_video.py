@@ -1,7 +1,8 @@
 """Video of the cohort 7 proximity network changing over the days before and after the merge.
 
 One step per 30-min APT chunk, each showing the 5-chunk (2.5 h) window centred on it, with
-interpolated frames between steps. Left: the arena (one cohort-7 APT frame, darkened), each
+interpolated frames between steps. Left: the arena (the median raw-video frame of the window,
+from ``arena_frames``; one fixed APT frame where none exists), each
 rat at its median position in the window, and edges whose width and opacity follow the
 fraction of time the pair spent within 1.5 body lengths. Right: the same edges on a fixed
 two-group circle. Bottom: group modularity and the between-group share over all days, with
@@ -10,6 +11,7 @@ Written with OpenCV, MPEG-4 Part 2 by default (``--codec avc1`` for H.264); no f
 
     python -m analysis.proximity_network.proximity_network_video
     python -m analysis.proximity_network.proximity_network_video --frames-per-step 4 --fps 30
+    python -m analysis.proximity_network.proximity_network_video --days -2 2 --theme light
 """
 
 from __future__ import annotations
@@ -24,12 +26,17 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from analysis.proximity_network import arena_frames as af  # noqa: E402
 from analysis.proximity_network import proximity_network as pn  # noqa: E402
 from analysis.proximity_network import run_proximity_network as rp  # noqa: E402
 
 W_PX, H_PX, DPI = 1920, 1080, 100
 ARENA_W, ARENA_H = 4696, 2048      # cohort-7 APT input video (social_videos4APT)
 NODE_MIN_D = 120.0                 # arena px; overlapping home positions are nudged apart
+# Display only: rats drawn as gone from this day (relative to the merge) onward. 621's
+# tracking turns intermittent on day -1 before it stops (removed before the merge), so it
+# would flicker; it fades out over the step into that day. Q and the shares are unchanged.
+FADE_FROM_DAY = {"rat621": -1}
 
 
 def _interp_weights(a: dict, b: dict, f: float) -> dict:
@@ -99,11 +106,19 @@ def main(argv=None) -> int:
                    help="only these days relative to the merge, inclusive (e.g. -2 2)")
     p.add_argument("--fps", type=int, default=24)
     p.add_argument("--frames-per-step", type=int, default=6)
-    p.add_argument("--hold-s", type=float, default=2.0, help="pause at the merge and the end")
+    p.add_argument("--hold-s", type=float, default=2.0, help="pause at the end")
+    p.add_argument("--positions", choices=["median", "mode"], default="median",
+                   help="where rats are drawn: median x/y over the window, or the most-"
+                        "visited spot (run the positions stage of run_proximity_network)")
+    p.add_argument("--background", choices=["median", "static"], default="median",
+                   help="median: each window's median raw-video frame (run arena_frames "
+                        "first); static: one fixed APT frame")
     p.add_argument("--layer", default=None, help="default: the primary layer of the network stage")
     p.add_argument("--max-frames", type=int, default=None, help="for a quick test")
     p.add_argument("--codec", choices=["mp4v", "avc1"], default="mp4v",
                    help="mp4v: small, not browser-playable; avc1: H.264, ~10x larger")
+    p.add_argument("--theme", choices=["dark", "light"], default="dark",
+                   help="light: white background, washed-out arena photo")
     p.add_argument("--preview", default=None, metavar="K1,K2",
                    help="write PNG stills of these window steps next to --out and stop")
     a = p.parse_args(argv)
@@ -121,7 +136,9 @@ def main(argv=None) -> int:
         raise SystemExit("run the wall and network stages first")
     lay = a.layer or rp.primary_layers(net)[0]
     g = rp.groups()
-    c = rp.COLORS["dark"]
+    c = dict(rp.COLORS[a.theme])
+    # grey for rats not in the arena: the light grid grey is too faint on white
+    c["absent"] = c["grid"] if a.theme == "dark" else "#c4c4c4"
     wins = net["windows"]
     # edge scale from every window, so a day range is drawn on the same scale as the full video
     allw = [w for win in wins for w in win[lay]["weights"].values()]
@@ -133,8 +150,19 @@ def main(argv=None) -> int:
             raise SystemExit(f"no windows on days {lo_d}..{hi_d}")
     if a.out is None:
         tag = f"_days{a.days[0]:+d}_{a.days[1]:+d}" if a.days else ""
+        tag += "_light" if a.theme == "light" else ""
+        tag += "_mode" if a.positions == "mode" else ""
         a.out = rp.OUT / f"proximity_network{tag}.mp4"
     n_w = len(wins)
+    if a.positions == "mode":
+        mp = rp._load(rp.CACHE / "mode_xy.pkl")
+        if mp is None:
+            raise SystemExit("run: python -m analysis.proximity_network.run_proximity_network "
+                             "positions")
+        # same rats as median_xy, so who is drawn does not change, only where
+        wins = [dict(w, median_xy={n: mp["mode_xy"][w["movie"]][n] for n in w["median_xy"]
+                                   if n in mp["mode_xy"].get(w["movie"], {})})
+                for w in wins]
     rats = sorted(g, key=lambda n: (g[n], n))
     circle = {n: np.array(v) for n, v in pn.circle_layout(rats, g).items()}
     day = np.array([rp.day_index(w["date"]) for w in wins])
@@ -153,18 +181,35 @@ def main(argv=None) -> int:
     fig.text(0.02, 0.955, "Cohort 7: who spends time near whom, before and after the two "
              "groups merge", fontsize=19, fontweight="bold", color=c["ink"])
     fig.text(0.02, 0.925, "Edge = fraction of a 2.5-h window two rats spent within 1.5 body "
-             "lengths (APT tracking).  Rats sit at their median position in the window "
-             "(nudged apart where they overlap).",
+             "lengths (APT tracking).  Rats sit at their "
+             + ("most-visited spot" if a.positions == "mode" else "median position")
+             + " in the window (nudged apart where they overlap).",
              fontsize=11.5, color=c["ink2"])
 
     # arena
     ax_a = fig.add_axes([0.02, 0.405, 0.66, 0.66 * W_PX / H_PX / (ARENA_W / ARENA_H)])
-    bg = cv2.imread(str(rp.OUT / "arena_frame.png"))
-    if bg is not None:
-        bg = cv2.resize(bg, (1600, int(1600 * bg.shape[0] / bg.shape[1])))
-        bg = cv2.GaussianBlur(bg, (0, 0), 1.5)       # less texture: clearer marks, smaller file
-        bg = (cv2.cvtColor(bg, cv2.COLOR_BGR2RGB) * 0.42).astype(np.uint8)
-        ax_a.imshow(bg, extent=[0, ARENA_W, ARENA_H, 0], interpolation="bilinear")
+    def prep_bg(gray):
+        gray = cv2.resize(gray, (af.OUT_W, af.OUT_H), interpolation=cv2.INTER_AREA)
+        gray = cv2.GaussianBlur(gray, (0, 0), 1.5)   # less texture: clearer marks, smaller file
+        gray = gray.astype(np.float32)
+        # dark: dimmed photo; light: photo washed out toward white, so marks stay on top
+        return gray * 0.42 if a.theme == "dark" else 255 * 0.6 + gray * 0.4
+
+    static = cv2.imread(str(rp.OUT / "arena_frame.png"), cv2.IMREAD_GRAYSCALE)
+    static = prep_bg(static) if static is not None else None
+    bgs = [static] * n_w
+    if a.background == "median":
+        movies = af.tracked_movies()
+        for i, w in enumerate(wins):
+            im = af.window_frame(movies, w["movie"])
+            if im is not None:
+                bgs[i] = prep_bg(im)
+        n_real = sum(b is not static for b in bgs)
+        print(f"background: median frames for {n_real} of {n_w} windows", flush=True)
+    bg_img = None
+    if bgs[0] is not None:
+        bg_img = ax_a.imshow(bgs[0], cmap="gray", vmin=0, vmax=255,
+                             extent=[0, ARENA_W, ARENA_H, 0], interpolation="bilinear")
     ax_a.set_xlim(0, ARENA_W)
     ax_a.set_ylim(ARENA_H, 0)
     ax_a.axis("off")
@@ -211,7 +256,9 @@ def main(argv=None) -> int:
     fig.text(0.875, 0.095, "between groups", fontsize=12, color=c["cross"], fontweight="bold")
     fig.text(0.71, 0.04, "Grey: not in the arena (621 and 633 removed before the merge;\n"
              "615 lost its implant on day 0 and is not tracked after).\n"
-             "Days 12, 15, 19, 22 are reserved for neural tests; tracking only.",
+             + ("Background: the window's median video frame (moving rats average out)."
+                if a.background == "median" else
+                "Days 12, 15, 19, 22 are reserved for neural tests; tracking only."),
              fontsize=8.5, color=c["ink2"], va="center", linespacing=1.4)
 
     # timeline strips
@@ -256,10 +303,7 @@ def main(argv=None) -> int:
     # frame schedule: (step, fraction) with holds at the start of the merge day and the end
     sched = []
     hold = int(round(a.hold_s * a.fps))
-    first_post = int(np.argmax(day >= 0))
     for k in range(n_w - 1):
-        if k == first_post:
-            sched += [(k, 0.0)] * hold
         sched += [(k, i / a.frames_per_step) for i in range(a.frames_per_step)]
     sched += [(n_w - 1, 0.0)] * hold
     if a.max_frames:
@@ -276,8 +320,16 @@ def main(argv=None) -> int:
         for fi, (k, f) in enumerate(sched):
             k2 = min(k + 1, n_w - 1)
             w0, w1 = wins[k], wins[k2]
+            keep = {}
+            for n, d0 in FADE_FROM_DAY.items():
+                v0, v1 = float(day[k] < d0), float(day[k2] < d0)
+                keep[n] = (1 - f) * v0 + f * v1
             weights = _interp_weights(w0[lay]["weights"], w1[lay]["weights"], f)
-            pos = _spread(_interp_pos(w0["median_xy"], w1["median_xy"], f), NODE_MIN_D)
+            weights = {pr: w * keep.get(pr[0], 1.0) * keep.get(pr[1], 1.0)
+                       for pr, w in weights.items()}
+            weights = {pr: w for pr, w in weights.items() if w > 0}
+            pos = _interp_pos(w0["median_xy"], w1["median_xy"], f)
+            pos = _spread({n: v for n, v in pos.items() if keep.get(n, 1.0) > 0}, NODE_MIN_D)
             t_now = (1 - f) * w0["t_mid"] + f * w1["t_mid"]
             xk = k + f
 
@@ -304,13 +356,26 @@ def main(argv=None) -> int:
             present = [n for n in rats if n in pos]
             nodes_a.set_offsets(np.array([pos[n] for n in present]) if present
                                 else np.zeros((0, 2)))
-            nodes_a.set_facecolors([c[g[n]] for n in present])
+            nodes_a.set_facecolors([to_rgba(c[g[n]], keep.get(n, 1.0)) for n in present])
+            nodes_a.set_edgecolors([to_rgba(c["bg"], keep.get(n, 1.0)) for n in present])
             for n in rats:
                 labels_a[n].set_visible(n in pos)
                 if n in pos:
                     labels_a[n].set_position(pos[n])
+                    labels_a[n].set_alpha(keep.get(n, 1.0))
             active = {r for pr in weights for r in pr}
-            nodes_g.set_facecolors([c[g[n]] if n in active else c["grid"] for n in rats])
+
+            def node_colour(n):
+                if n not in active:
+                    return to_rgba(c["absent"])
+                kn = keep.get(n, 1.0)                # blend toward grey while fading
+                return tuple(kn * x + (1 - kn) * y
+                             for x, y in zip(to_rgba(c[g[n]]), to_rgba(c["absent"])))
+            nodes_g.set_facecolors([node_colour(n) for n in rats])
+
+            if bg_img is not None and bgs[k] is not None and bgs[k2] is not None:
+                bg_img.set_data(bgs[k] if f == 0 or bgs[k] is bgs[k2]
+                                else (1 - f) * bgs[k] + f * bgs[k2])
 
             opened = np.isfinite(door_t) and t_now >= door_t
             wall_line.set_linestyle((0, (4, 4)) if opened else "-")
@@ -321,9 +386,7 @@ def main(argv=None) -> int:
             date = w0["date"] if f < 0.5 else w1["date"]
             lt = rp.local_time(t_now)
             t_day.set_text(f"Day {dnow:+d}   ({int(date[6:])} Dec 2025)")
-            t_time.set_text(f"window centred on {lt.strftime('%H:%M')}"
-                            + ("   (reserved day, tracking only)"
-                               if date in rp.RESERVED_DAYS else ""))
+            t_time.set_text(f"window centred on {lt.strftime('%H:%M')}")
             if dnow < 0:
                 t_phase.set_text("Before the merge: groups apart")
                 t_phase.set_color(c["ink2"])

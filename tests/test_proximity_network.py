@@ -142,3 +142,40 @@ class TestTime:
     def test_circle_layout_sides(self):
         pos = pn.circle_layout(A + B, GROUPS)
         assert all(pos[n][0] < 0 for n in A) and all(pos[n][0] > 0 for n in B)
+
+
+class TestArenaFrames:
+    MOVIES = [f"cohort7_20251214_{h:02d}{m}" for h in range(9, 12) for m in ("29", "59")] + \
+             [f"cohort7_20251215_{h:02d}{m}" for h in range(9, 11) for m in ("29", "59")]
+
+    def test_window_movies_matches_sliding_windows(self):
+        from analysis.proximity_network import arena_frames as af
+        days = [m.split("_")[1] for m in self.MOVIES]
+        wins = pn.sliding_windows(np.arange(len(self.MOVIES), dtype=float), days, n_chunks=5)
+        for i, m in enumerate(self.MOVIES):
+            assert af.window_movies(self.MOVIES, m, 5) == [self.MOVIES[j] for j in wins[i]]
+
+    def test_raw_video_name(self):
+        from analysis.proximity_network import arena_frames as af
+        p = af.raw_video("cohort7_20251216_0859")
+        assert p.name == "RatCity_20251216_0859_40Hz.mp4" and p.parent.name == "social_videos"
+
+
+class TestOccupancyPeak:
+    def test_peak_is_the_most_used_place(self):
+        rng = np.random.default_rng(0)
+        a = rng.normal([500, 1500], 20, size=(400, 2))     # 40%: the most-used place
+        b = rng.normal([3000, 500], 20, size=(350, 2))     # 35%
+        c = rng.normal([3000, 1500], 20, size=(250, 2))    # 25%
+        xy = np.vstack([a, b, c, np.full((50, 2), np.nan)])
+        h = pn.occupancy_hist(xy, 50, 4696, 2048)
+        assert h.sum() == 1000
+        peak = pn.occupancy_peak(h, 50, 1.5)
+        assert np.linalg.norm(peak - [500, 1500]) < 50
+        # the per-coordinate median takes x from b+c and y from a+c: the least-used place
+        med = np.nanmedian(xy, axis=0)
+        assert np.linalg.norm(med - [3000, 1500]) < 100
+
+    def test_empty_gives_none(self):
+        h = pn.occupancy_hist(np.full((10, 2), np.nan), 50, 1000, 1000)
+        assert pn.occupancy_peak(h, 50, 1.5) is None

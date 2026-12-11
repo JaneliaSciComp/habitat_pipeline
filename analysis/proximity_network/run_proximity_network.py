@@ -783,8 +783,48 @@ def write_report(net: Dict, wallres: Dict, days_df: pd.DataFrame, C: np.ndarray,
 # --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
+POS_BIN_PX = 50.0                  # occupancy grid for the most-visited spot
+POS_SIGMA_BINS = 1.5               # smoothing (75 px, about a third of a body length)
+ARENA_W_PX, ARENA_H_PX = 4696, 2048
+
+
+def stage_positions(refresh: bool) -> None:
+    """Each rat's most-visited spot per sliding window (display positions for the video).
+
+    Same windows and the same inclusion rule as ``median_xy`` (a rat counts in a chunk when it
+    is tracked in more than 10% of its samples); the window's occupancy is summed over its
+    chunks, smoothed, and its peak taken.
+    """
+    out_p = CACHE / "mode_xy.pkl"
+    if out_p.exists() and not refresh:
+        print("positions: cached")
+        return
+    chunks = load_chunks()
+    hists = []
+    for c in chunks:
+        h = {}
+        for k, n in enumerate(c["names"]):
+            ok = np.all(np.isfinite(c["xy"][k]), 1)
+            if ok.sum() > 0.1 * ok.size:
+                h[n] = pn.occupancy_hist(c["xy"][k], POS_BIN_PX, ARENA_W_PX, ARENA_H_PX)
+        hists.append(h)
+    wins = pn.sliding_windows([0.5 * (float(c["t_unix"][0]) + float(c["t_unix"][-1]))
+                               for c in chunks], [c["date"] for c in chunks], WINDOW_CHUNKS)
+    out = {}
+    for k, idx in enumerate(wins):
+        pos = {}
+        for n in {n for i in idx for n in hists[i]}:
+            peak = pn.occupancy_peak(sum(hists[i][n] for i in idx if n in hists[i]),
+                                     POS_BIN_PX, POS_SIGMA_BINS)
+            if peak is not None:
+                pos[n] = peak
+        out[chunks[k]["movie"]] = pos
+    _save(out_p, {"bin_px": POS_BIN_PX, "sigma_bins": POS_SIGMA_BINS, "mode_xy": out})
+    print(f"positions: {len(out)} windows -> {out_p}")
+
+
 STAGES = {"tracking": None, "wall": stage_wall, "network": stage_network,
-          "figures": stage_figures}
+          "figures": stage_figures, "positions": stage_positions}
 
 
 def main(argv=None) -> int:

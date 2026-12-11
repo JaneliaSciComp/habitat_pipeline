@@ -345,3 +345,28 @@ def circle_layout(names: Sequence[str], groups: Mapping[str, str],
             ang = math.radians(a0 + (a1 - a0) * frac)
             pos[n] = (math.cos(ang), math.sin(ang))
     return pos
+
+
+def occupancy_hist(xy: np.ndarray, bin_px: float, width: float, height: float) -> np.ndarray:
+    """Counts of the finite (x, y) rows of ``xy`` on a ``bin_px`` grid over [0, width) x
+    [0, height); shape (n_y, n_x)."""
+    nx, ny = int(math.ceil(width / bin_px)), int(math.ceil(height / bin_px))
+    ok = np.all(np.isfinite(xy), axis=1)
+    h, _, _ = np.histogram2d(xy[ok, 1], xy[ok, 0], bins=(ny, nx),
+                             range=((0, ny * bin_px), (0, nx * bin_px)))
+    return h
+
+
+def occupancy_peak(counts: np.ndarray, bin_px: float, sigma_bins: float) -> Optional[np.ndarray]:
+    """(x, y) centre of the most-visited bin after Gaussian smoothing; None if empty.
+
+    Unlike a per-coordinate median, the peak is a place the animal actually spent time: an
+    animal that splits its time between two nests is put in the one it used more, not
+    between them.
+    """
+    if counts.sum() <= 0:
+        return None
+    from scipy.ndimage import gaussian_filter
+    sm = gaussian_filter(counts.astype(float), sigma_bins, mode="constant")
+    iy, ix = np.unravel_index(int(np.argmax(sm)), sm.shape)
+    return np.array([(ix + 0.5) * bin_px, (iy + 0.5) * bin_px])

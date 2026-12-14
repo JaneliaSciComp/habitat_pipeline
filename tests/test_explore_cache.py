@@ -66,6 +66,103 @@ class TestCompute:
         assert xc.fit_pca_trajectory(StubKs(n_cells=2), 0.5, 5.0, 100.0) is None
 
 
+class TestPcaSmoothing:
+    def test_default_is_one_second(self):
+        assert xc.DEFAULT_PCA_SMOOTH == 1.0
+        a = xc.fit_pca_trajectory(StubKs(), 0.5, 5.0, 120.0)
+        b = xc.fit_pca_trajectory(StubKs(), 0.5, 5.0, 120.0, smooth_s=1.0)
+        np.testing.assert_array_equal(a["scores"], b["scores"])
+        assert a["smooth_s"] == 1.0
+        assert xc.compute_view_products(
+            StubKs(), xc.DEFAULT_RASTER_BIN, xc.DEFAULT_PCA_BIN)["pca"]["smooth_s"] == 1.0
+
+    def test_zero_turns_it_off(self):
+        """smooth_s=0 is the plain fit: z-score the binned rates, then PCA."""
+        from scipy.stats import zscore
+        from sklearn.decomposition import PCA
+        ks = StubKs()
+        off = xc.fit_pca_trajectory(ks, 0.5, 5.0, 120.0, smooth_s=0.0)
+        spks, _ = ks.bin_spike_times(0.5, 5.0, 120.0)
+        expected = PCA(n_components=3).fit_transform(
+            np.nan_to_num(zscore(spks.astype(float), axis=1), nan=0.0).T)
+        np.testing.assert_allclose(off["scores"], expected)
+        assert off["smooth_s"] == 0.0
+
+    def test_smoothing_gives_a_smoother_path(self):
+        raw = xc.fit_pca_trajectory(StubKs(), 0.5, 5.0, 120.0, smooth_s=0.0)
+        smooth = xc.fit_pca_trajectory(StubKs(), 0.5, 5.0, 120.0, smooth_s=2.0)
+        assert smooth["smooth_s"] == 2.0
+        assert smooth["scores"].shape == raw["scores"].shape
+        np.testing.assert_array_equal(smooth["bin_centers"], raw["bin_centers"])
+
+        # Step length relative to spread: Poisson-like stub rates are pure noise,
+        # so smoothing must shrink bin-to-bin jumps well below the cloud's size.
+        def roughness(s):
+            return np.linalg.norm(np.diff(s, axis=0), axis=1).mean() / s.std(axis=0).sum()
+        assert roughness(smooth["scores"]) < 0.5 * roughness(raw["scores"])
+
+    def test_smoothing_is_applied_before_the_fit(self):
+        """The axes are refitted, not the raw trajectory blurred afterwards."""
+        from scipy.ndimage import gaussian_filter1d
+        raw = xc.fit_pca_trajectory(StubKs(), 0.5, 5.0, 120.0, smooth_s=0.0)
+        smooth = xc.fit_pca_trajectory(StubKs(), 0.5, 5.0, 120.0, smooth_s=2.0)
+        blurred = gaussian_filter1d(raw["scores"], sigma=4.0, axis=0, mode="reflect")
+        assert not np.allclose(np.abs(smooth["scores"]), np.abs(blurred), atol=1e-6)
+        assert not np.allclose(smooth["var_explained"], raw["var_explained"])
+
+    def test_legacy_cached_trajectory_reads_as_unsmoothed(self):
+        assert xc.pca_smoothing({"scores": None, "pca_bin": 0.5}) == 0.0
+        assert xc.pca_smoothing(None) == xc.DEFAULT_PCA_SMOOTH
+
+    @pytest.mark.parametrize("smooth", [0.0, 2.0])
+    def test_non_default_smoothing_is_not_cached(self, smooth):
+        products = xc.compute_view_products(StubKs(), xc.DEFAULT_RASTER_BIN,
+                                            xc.DEFAULT_PCA_BIN, pca_smooth=smooth)
+        assert not xc.is_default_bins(xc.DEFAULT_RASTER_BIN, xc.DEFAULT_PCA_BIN, smooth)
+        assert xc.save_view_cache("cohort7", "s", "rat613", products, None, "sig") is None
+        assert xc.load_view_cache("cohort7", "s", "rat613") is None
+
+
+class TestCachedPcaUpgrade:
+    """Views cached before the 1 s default hold an unsmoothed PCA; the refit is
+    written back into them rather than discarding their rastermap."""
+
+    def _legacy_entry(self):
+        products = xc.compute_view_products(StubKs(), xc.DEFAULT_RASTER_BIN, xc.DEFAULT_PCA_BIN)
+        assert xc.save_view_cache("cohort7", "s", "rat613", products, None, "sig")
+        legacy = xc.fit_pca_trajectory(StubKs(), 0.5, 5.0, 120.0, smooth_s=0.0)
+        del legacy["smooth_s"]                      # written before the key existed
+        path = xc.cache_path("cohort7", "s", "rat613")
+        with open(path, "rb") as fh:
+            entry = pickle.load(fh)
+        entry["pca"] = legacy
+        with open(path, "wb") as fh:
+            pickle.dump(entry, fh)
+        return products
+
+    def test_legacy_entry_loads_and_reads_as_needing_a_refit(self):
+        self._legacy_entry()
+        entry = xc.load_view_cache("cohort7", "s", "rat613")
+        assert entry is not None and entry["raster_img"] is not None
+        assert xc.pca_smoothing(entry["pca"]) == 0.0
+        assert not xc.is_default_pca(entry["pca"])
+
+    def test_refit_is_written_back(self):
+        products = self._legacy_entry()
+        assert xc.update_cached_pca("cohort7", "s", "rat613", products["pca"], "sig")
+        entry = xc.load_view_cache("cohort7", "s", "rat613")
+        assert xc.is_default_pca(entry["pca"])
+        np.testing.assert_array_equal(entry["pca"]["scores"], products["pca"]["scores"])
+
+    def test_write_back_refuses_other_sources_or_settings(self):
+        products = self._legacy_entry()
+        assert not xc.update_cached_pca("cohort7", "s", "rat613", products["pca"], "newer")
+        off = xc.fit_pca_trajectory(StubKs(), 0.5, 5.0, 120.0, smooth_s=0.0)
+        assert not xc.update_cached_pca("cohort7", "s", "rat613", off, "sig")
+        assert not xc.update_cached_pca("cohort7", "absent", "rat613", products["pca"], "sig")
+        assert not xc.is_default_pca(xc.load_view_cache("cohort7", "s", "rat613")["pca"])
+
+
 class TestSignature:
     def test_stable_when_nothing_changes(self, sources):
         ks, ev = sources

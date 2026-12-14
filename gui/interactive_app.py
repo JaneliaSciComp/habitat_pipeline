@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -180,7 +181,7 @@ def _build_pop_data(events, pca_base, behavior_type, animal_id, min_events,
     }
 
 
-def _load_full(cfg, session_id, animal_id, raster_bin, pca_bin, cached_signature):
+def _load_full(cfg, session_id, animal_id, raster_bin, pca_bin, pca_smooth, cached_signature):
     """Everything the explore view needs, from the share. Blocking; runs in a thread.
 
     Rastermap and PCA are recomputed only when the sources differ from the
@@ -198,7 +199,7 @@ def _load_full(cfg, session_id, animal_id, raster_bin, pca_bin, cached_signature
     events.synchronize_with_ephys(sync, create_new_columns=True)
 
     if signature != cached_signature:
-        products = xc.compute_view_products(ks_data, raster_bin, pca_bin)
+        products = xc.compute_view_products(ks_data, raster_bin, pca_bin, pca_smooth)
     else:
         products = None
         ks_data.filter_cells_by_firing_patterns()   # what later re-binning expects
@@ -533,6 +534,12 @@ class HabitatApp:
         self.pca_bin_sl = pn.widgets.FloatSlider(
             name="PCA bin size (s)", value=0.5, start=0.1, end=2.0, step=0.1
         )
+        # Gaussian sigma on the binned rates before the PCA (0 = off); refits
+        # like a bin change, so it waits for the spikes on a cached view.
+        self.pca_smooth_sl = pn.widgets.FloatSlider(
+            name="PCA smoothing σ (s)", value=xc.DEFAULT_PCA_SMOOTH,
+            start=0.0, end=5.0, step=0.25,
+        )
         self.raster_bin_sl = pn.widgets.FloatSlider(
             name="Rastermap bin size (s)", value=1.0, start=0.1, end=2.0, step=0.1
         )
@@ -599,6 +606,8 @@ class HabitatApp:
         self.btype_sel.param.watch(self._on_behavior_change, "value")
         self.min_events_sl.param.watch(self._on_behavior_change, "value")
         self.pca_bin_sl.param.watch(self._on_behavior_change, "value")
+        # value_throttled: refit once on release, not at every step of a drag.
+        self.pca_smooth_sl.param.watch(self._on_behavior_change, "value_throttled")
         self._update_sessions()
         pn.state.add_periodic_callback(self._check_range_update, period=600)
         pn.state.add_periodic_callback(self._flush_cursor, period=CURSOR_PERIOD_MS)
@@ -726,6 +735,8 @@ class HabitatApp:
             self.min_events_sl.value = state["min_events"]
         if state.get("pca_bin") is not None:
             self.pca_bin_sl.value = state["pca_bin"]
+        if state.get("pca_smooth") is not None:
+            self.pca_smooth_sl.value = state["pca_smooth"]
         if state.get("raster_bin") is not None:
             self.raster_bin_sl.value = state["raster_bin"]
 
@@ -757,6 +768,7 @@ class HabitatApp:
         cohort = COHORT_NAMES[cohort_label]
         cfg = CONFIG_OPTIONS[cohort_label]
         raster_bin, pca_bin = self.raster_bin_sl.value, self.pca_bin_sl.value
+        pca_smooth = self.pca_smooth_sl.value
 
         if self._restore_data(cohort_label, session_id, animal_id):
             self._set_status()
@@ -764,7 +776,7 @@ class HabitatApp:
             return
 
         cached = (xc.load_view_cache(cohort, session_id, animal_id)
-                  if xc.is_default_bins(raster_bin, pca_bin) else None)
+                  if xc.is_default_bins(raster_bin, pca_bin, pca_smooth) else None)
         self._cebra, self._signature = None, None      # never carry over another session's
         self._cebra_pos, self._track_sig = None, None
         self._umap = self._cebra_ev = self._cebra_evp = None
@@ -802,8 +814,8 @@ class HabitatApp:
             saved = datetime.fromtimestamp(cached["saved_at"]).strftime("%Y-%m-%d %H:%M")
             self._set_status(
                 f"Showing the cached view of {animal_id} · {session_id} (saved {saved}). "
-                "Loading the full spike data in the background — a PCA bin-size change "
-                "applies once it finishes.", "info")
+                "Loading the full spike data in the background — a PCA bin-size or "
+                "smoothing change applies once it finishes.", "info")
             self._refresh_behavior()
         else:
             self._set_status()
@@ -816,7 +828,7 @@ class HabitatApp:
         self._loading = True
         try:
             result = await asyncio.to_thread(
-                _load_full, cfg, session_id, animal_id, raster_bin, pca_bin,
+                _load_full, cfg, session_id, animal_id, raster_bin, pca_bin, pca_smooth,
                 cached["signature"] if cached else None)
         except Exception as e:
             logger.exception("loading %s %s failed", animal_id, session_id)
@@ -872,6 +884,7 @@ class HabitatApp:
             "btype_label": self.btype_sel.value,
             "min_events": self.min_events_sl.value,
             "pca_bin": self.pca_bin_sl.value,
+            "pca_smooth": self.pca_smooth_sl.value,
             "raster_bin": self.raster_bin_sl.value,
             "view": "explore",
         }
@@ -927,7 +940,8 @@ class HabitatApp:
 
     def _pca_needs_refit(self):
         return (self._pca is not None
-                and abs(self._pca["pca_bin"] - self.pca_bin_sl.value) > 1e-9)
+                and (abs(self._pca["pca_bin"] - self.pca_bin_sl.value) > 1e-9
+                     or abs(xc.pca_smoothing(self._pca) - self.pca_smooth_sl.value) > 1e-9))
 
     # ── Refresh: rebuild timeline + PCA, reuse rastermap image ───────────────
 
@@ -946,13 +960,26 @@ class HabitatApp:
             # Without spikes (cached view) the old trajectory stays until the
             # background load finishes; _load_session then redraws.
             self._pca = xc.fit_pca_trajectory(
-                self._ks_data, self.pca_bin_sl.value, self._t0, self._t1)
+                self._ks_data, self.pca_bin_sl.value, self._t0, self._t1,
+                self.pca_smooth_sl.value)
             data = pn.state.cache.get(_cache_key(
                 self.cohort_sel.value, self.session_sel.value, animal_id))
             if data is not None:
                 data["pca"] = self._pca
+            # A disk-cached view from before the default smoothing changed held
+            # an unsmoothed PCA: store the refit so the next visit draws it at
+            # once. update_cached_pca ignores non-default settings. Off the
+            # event loop: it rewrites the whole cache pickle.
+            if xc.is_default_pca(self._pca) and self._signature:
+                threading.Thread(
+                    target=xc.update_cached_pca, daemon=True,
+                    args=(COHORT_NAMES[self.cohort_sel.value], self.session_sel.value,
+                          animal_id, self._pca, self._signature)).start()
+        smooth = xc.pca_smoothing(self._pca)
         self._full_pop = _build_pop_data(
             self._events, self._pca, btype, animal_id, self.min_events_sl.value,
+            subtitle=(f"rates Gaussian-smoothed, σ = {smooth:g} s, before the fit"
+                      if smooth > 0 else ""),
         )
 
         # ── Build Bokeh figures ────────────────────────────────────────────────
@@ -1604,6 +1631,7 @@ class HabitatApp:
             state["btype_label"] = self.btype_sel.value
             state["min_events"] = self.min_events_sl.value
             state["pca_bin"] = self.pca_bin_sl.value
+            state["pca_smooth"] = self.pca_smooth_sl.value
         self._refresh_behavior()
 
     # ── Layout ─────────────────────────────────────────────────────────────────
@@ -1635,6 +1663,7 @@ class HabitatApp:
             pn.layout.Divider(),
             "## PCA",
             self.pca_bin_sl,
+            self.pca_smooth_sl,
             pn.layout.Divider(),
             "## Rastermap",
             self.raster_bin_sl,

@@ -33,6 +33,7 @@ from typing import Any, Dict, Optional, Sequence
 
 import numpy as np
 import pandas as pd
+from scipy.ndimage import gaussian_filter1d
 from scipy.stats import zscore
 from sklearn.decomposition import PCA
 
@@ -50,6 +51,11 @@ TRAJECTORY_VERSION = 3
 #: The bin sizes the explore sliders start at; only these are cached.
 DEFAULT_RASTER_BIN = 1.0
 DEFAULT_PCA_BIN = 0.5
+#: Gaussian sigma (s) applied to the binned rates before the PCA; 0 = off.
+#: Views cached before smoothing existed hold an unsmoothed PCA. They still load
+#: (the rastermap in them is the slow part), and the app refits the PCA once the
+#: spikes are in and writes it back with :func:`update_cached_pca`.
+DEFAULT_PCA_SMOOTH = 1.0
 
 #: Kilosort outputs whose change invalidates a cached view. ``kilosort_*.pkl``
 #: is itself a cache of these, so it is deliberately not part of the signature.
@@ -97,25 +103,48 @@ def fit_rastermap(fr_matrix):
     )
 
 
-def fit_pca_trajectory(ks_data, pca_bin, t0, t1) -> Optional[Dict[str, np.ndarray]]:
+def fit_pca_trajectory(ks_data, pca_bin, t0, t1,
+                       smooth_s: float = DEFAULT_PCA_SMOOTH) -> Optional[Dict[str, np.ndarray]]:
     """3-component PCA of z-scored quality-cell rates over the whole recording.
 
-    Behaviour-independent, so it is computed once per (session, animal, bin)
-    and the event markers are laid on top later. ``None`` for < 3 cells.
+    ``smooth_s`` > 0 Gaussian-smooths each cell's binned rate along time (sigma
+    in seconds, ``smooth_s / pca_bin`` bins, reflect at the edges) *before* the
+    z-score and the fit, as ``MultiAnimalSession.get_common_binned_rates`` does.
+    So the PC axes are fitted to the smoothed activity, not merely a blurred
+    plot of the unsmoothed trajectory.
+
+    Behaviour-independent, so it is computed once per (session, animal, bin,
+    smoothing) and the event markers are laid on top later. ``None`` for < 3 cells.
     """
     spks, bin_centers = ks_data.bin_spike_times(
         bin_size_sec=pca_bin, t_start=t0, t_end=t1, filtered_only=True,
     )
     if spks.shape[0] < 3:
         return None
-    X = np.nan_to_num(zscore(spks, axis=1), nan=0.0)
+    rates = np.asarray(spks, dtype=np.float64)
+    if smooth_s > 0:
+        rates = gaussian_filter1d(rates, sigma=smooth_s / pca_bin, axis=1, mode="reflect")
+    X = np.nan_to_num(zscore(rates, axis=1), nan=0.0)
     pca = PCA(n_components=3)
     return {
         "scores": pca.fit_transform(X.T),          # (n_bins, 3)
         "bin_centers": bin_centers,
         "var_explained": pca.explained_variance_ratio_,
         "pca_bin": float(pca_bin),
+        "smooth_s": float(smooth_s),
     }
+
+
+def pca_smoothing(pca: Optional[Dict[str, Any]]) -> float:
+    """The smoothing a fitted trajectory used; cached views from before it existed had none."""
+    return float(pca.get("smooth_s", 0.0)) if pca else DEFAULT_PCA_SMOOTH
+
+
+def is_default_pca(pca: Optional[Dict[str, Any]]) -> bool:
+    """Whether a fitted trajectory was made at the default PCA bin and smoothing."""
+    return (pca is not None
+            and abs(pca["pca_bin"] - DEFAULT_PCA_BIN) < 1e-9
+            and abs(pca_smoothing(pca) - DEFAULT_PCA_SMOOTH) < 1e-9)
 
 
 #: CEBRA fit defaults. Only these are cached (one entry per session/animal).
@@ -489,7 +518,8 @@ def fit_umap_embedding(ks_data, bin_size: float, t0: float, t1: float, *,
     }
 
 
-def compute_view_products(ks_data, raster_bin: float, pca_bin: float) -> Dict[str, Any]:
+def compute_view_products(ks_data, raster_bin: float, pca_bin: float,
+                          pca_smooth: float = DEFAULT_PCA_SMOOTH) -> Dict[str, Any]:
     """Rastermap image, its span and the PCA trajectory for one loaded session."""
     indices = quality_indices(ks_data)
     if not indices:
@@ -502,7 +532,7 @@ def compute_view_products(ks_data, raster_bin: float, pca_bin: float) -> Dict[st
         "raster_bin": float(raster_bin),
         "t0": t0,
         "t1": t1,
-        "pca": fit_pca_trajectory(ks_data, pca_bin, t0, t1),
+        "pca": fit_pca_trajectory(ks_data, pca_bin, t0, t1, pca_smooth),
     }
 
 
@@ -648,6 +678,36 @@ def update_cached_trajectory(cohort: str, session_id: str, animal_id: str,
     return True
 
 
+def update_cached_pca(cohort: str, session_id: str, animal_id: str,
+                      pca: Optional[Dict[str, Any]], signature: str) -> bool:
+    """Replace the PCA trajectory in an existing cache entry.
+
+    For entries written before the default smoothing changed: the app refits
+    once the spikes are loaded and stores the result here, so the next visit
+    draws the right trajectory at once. No-op unless ``pca`` is at the default
+    bin and smoothing, and the entry was computed from the same sources
+    (``signature``), so a newer entry is never overwritten with an older fit.
+    """
+    if not is_default_pca(pca):
+        return False
+    path = cache_path(cohort, session_id, animal_id)
+    if not path.exists():
+        return False
+    try:
+        with open(path, "rb") as fh:
+            entry = pickle.load(fh)
+    except Exception:
+        return False
+    if entry.get("signature") != signature:
+        return False
+    entry["pca"] = pca
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "wb") as fh:
+        pickle.dump(entry, fh, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp, path)
+    return True
+
+
 #: Cache-entry keys: the time fit keeps its original key, so older entries still load.
 CEBRA_KEYS = {"time": "cebra", "position": "cebra_position", "events": "cebra_events",
               "events_position": "cebra_events_position"}
@@ -737,16 +797,20 @@ def cache_path(cohort: str, session_id: str, animal_id: str) -> Path:
     return CACHE_DIR / f"{_safe(cohort)}__{_safe(session_id)}__{_safe(animal_id)}.pkl"
 
 
-def is_default_bins(raster_bin: float, pca_bin: float) -> bool:
+def is_default_bins(raster_bin: float, pca_bin: float,
+                    pca_smooth: float = DEFAULT_PCA_SMOOTH) -> bool:
+    """Whether these view settings are the cached ones (bins and PCA smoothing)."""
     return (abs(raster_bin - DEFAULT_RASTER_BIN) < 1e-9
-            and abs(pca_bin - DEFAULT_PCA_BIN) < 1e-9)
+            and abs(pca_bin - DEFAULT_PCA_BIN) < 1e-9
+            and abs(pca_smooth - DEFAULT_PCA_SMOOTH) < 1e-9)
 
 
 def save_view_cache(cohort: str, session_id: str, animal_id: str,
                     products: Dict[str, Any], events, signature: str) -> Optional[Path]:
     """Persist a computed view. Silently skips non-default bin sizes."""
     pca = products.get("pca")
-    if not is_default_bins(products["raster_bin"], pca["pca_bin"] if pca else DEFAULT_PCA_BIN):
+    if not is_default_bins(products["raster_bin"], pca["pca_bin"] if pca else DEFAULT_PCA_BIN,
+                           pca_smoothing(pca)):
         return None
     entry = {
         "version": EXPLORE_CACHE_VERSION,

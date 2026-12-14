@@ -48,11 +48,23 @@ C_EVENT = "#dd6b20"
 C_FERAL = "#6b46c1"
 C_BLOCK = "#f6ad55"
 
-_HHMM = CustomJSTickFormatter(code="""
+_HHMM_JS = """
     const h = Math.floor(tick) % 24;
     const m = Math.round((tick - Math.floor(tick)) * 60);
     return String(h).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
-""")
+"""
+
+
+def _hhmm_formatter() -> CustomJSTickFormatter:
+    """A fresh hours→HH:MM formatter for one figure.
+
+    Never share one instance at module level: a Bokeh model belongs to a single
+    document, and the server builds one document per browser session, so a
+    shared formatter worked in the first session and drew every tick as
+    'undefined' in later ones.
+    """
+    return CustomJSTickFormatter(code=_HHMM_JS)
+
 
 #: Columns shown in the table, with their header titles.
 TABLE_TITLES = {
@@ -97,6 +109,15 @@ TABLE_CSS = """
     transform: scale(0.7);
 }
 .tabulator-row .tabulator-cell { padding: 4px 3px; }
+/* The theme's hover (white on rgb(0,114,181)) is all but the selection colour
+   (rgb(36,134,192)), so a row merely under the mouse read as selected: moving
+   or scrolling over the table looked like clicking through sessions while the
+   detail pane stayed put. Hover is now a faint tint; only a click turns a row
+   solid blue. Translucent and colour-inherit, so the dark theme works too. */
+.tabulator-row.tabulator-selectable:hover:not(.tabulator-selected) {
+    background-color: rgba(0, 114, 181, 0.14) !important;
+    color: inherit !important;
+}
 """
 
 
@@ -403,6 +424,7 @@ class SessionBrowser:
                 if an["animal"] not in ephys_rows:
                     ephys_rows[an["animal"]] = len(ephys_rows)
         n_e = len(ephys_rows)
+        ephys_h: list = []        # every ephys bar's [start, end], hours since midnight
         for rid in day["recordings"]:
             d = index["details"].get(rid) or {}
             s = d.get("sync")
@@ -413,6 +435,7 @@ class SessionBrowser:
                 t = np.array(w) * s["slope"] + s["intercept"]
                 y = n_e - 1 - ephys_rows[an["animal"]]
                 mine = rid == det["recording"]
+                ephys_h.extend(_hours(t, midnight))
                 add(*_hours(t, midnight), y, C_EPHYS if mine else C_EPHYS_OTHER,
                     f"{an['animal']} ephys",
                     f"{rid}: {an['n_quality_cells']} good / {an['n_clusters']} clusters, "
@@ -478,18 +501,29 @@ class SessionBrowser:
             if has_feral and feral_ev is not None and len(feral_ev) else np.array([])
         lo, hi = (min(xs), max(xs)) if xs else (0, 24)
         pad = max(0.25, 0.03 * (hi - lo))
+        # Open on the day's ephys span (all animals, all blocks); everything drawn
+        # stays reachable by pan/zoom-out. A video-only day shows everything.
+        if ephys_h:
+            v_lo, v_hi = min(ephys_h), max(ephys_h)
+            v_pad = max(0.1, 0.02 * (v_hi - v_lo))
+            view = (v_lo - v_pad, v_hi + v_pad)
+            span = "ephys span of the day"
+        else:
+            view = (lo - pad, hi + pad)
+            span = "whole day"
+        bounds = (min(lo - 2 * pad, view[0]), max(hi + 2 * pad, view[1]))
 
         n_rows = len(labels)
         p = figure(
             height=max(170, 26 * n_rows + 70), sizing_mode="stretch_width",
-            x_range=Range1d(lo - pad, hi + pad, bounds=(lo - 2 * pad, hi + 2 * pad)),
+            x_range=Range1d(*view, bounds=bounds),
             y_range=Range1d(y_min - 0.2, n_e - 0.3),
             tools="xpan,xwheel_zoom,reset", active_scroll="xwheel_zoom",
             toolbar_location="right",
-            title=f"{det['date']} — whole day, "
+            title=f"{det['date']} — {span}, "
                   + ("video-only chunks opaque" if det.get("video_only") else "selected block shaded"),
         )
-        p.xaxis.formatter = _HHMM
+        p.xaxis.formatter = _hhmm_formatter()
         p.xaxis.axis_label = "local time"
         p.yaxis.ticker = FixedTicker(ticks=sorted(labels))
         p.yaxis.major_label_overrides = {k: v for k, v in labels.items()}
